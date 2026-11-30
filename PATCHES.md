@@ -1001,3 +1001,11 @@ protocols::ssh::tests::unfinished_ssh_identification_keeps_the_receive_cut, with
 normal SSH end/reader tests. Prior native-change evidence at
 cd211e9eb3595a25fbaa524e1fb272fe11600aed passed on macOS arm64; the Boundless-only
 replacement is verified by the rebased integration run, not assumed from that result.
+
+### Bound client channel and authentication state
+
+The optional transport channel count holds the pending open and the last native reader or writer. The client writer clamps payload before queuing, and the application drains yield after ten messages. The existing priority and release owners still decide retirement. Upstream bounds the individual queues but drains until they empty or data stalls. A producer refilling a queue could keep extending the staged write. `native_channel_slot_follows_pending_open_holds` covers the open checkpoint.
+
+The private login queue refuses its ninth outstanding reply instead of waiting on its own consumer. The GSSAPI consumer can finish reading established facts after its sender closes. The ordered login result and the session end keep their existing publication paths. `native_auth_reply_queue_refuses_without_waiting` checks the peer packet producer and preceding replies.
+
+The first outstanding keepalive keeps its FIFO position until a real reply. A no-reply send creates no position. Upstream queues every timer send and resets missed intervals when ordinary traffic arrives. `native_keepalive_keeps_one_real_fifo_position` checks both forms and resumption after disposition.

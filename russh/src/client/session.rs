@@ -474,14 +474,18 @@ impl Session {
     }
 
     pub fn send_keepalive(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::Keepalive);
+        if want_reply && self.open_global_requests.iter().any(|entry| matches!(entry, crate::session::GlobalRequestResponse::Keepalive)) {
+            return Ok(());
+        }
         if let Some(ref mut enc) = self.common.encrypted {
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "keepalive@openssh.com".encode(&mut enc.write)?;
                 (want_reply as u8).encode(&mut enc.write)?;
             });
+            if want_reply {
+                self.open_global_requests.push_back(crate::session::GlobalRequestResponse::Keepalive);
+            }
         }
         Ok(())
     }

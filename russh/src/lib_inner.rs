@@ -153,6 +153,14 @@ pub enum Error {
     #[error("Failed to open channel ({0:?})")]
     ChannelOpenFailure(RemoteChannelOpenFailureInfo),
 
+    /// All configured native channel slots are occupied.
+    #[error("SSH transport has reached its {maximum} channel limit")]
+    ChannelCapacity { maximum: usize },
+
+    /// Authentication produced more replies than the private handle can retain.
+    #[error("SSH authentication has reached its {maximum} pending reply limit")]
+    AuthReplyLimit { maximum: usize },
+
     /// Disconnected
     #[error("Disconnected")]
     Disconnect,

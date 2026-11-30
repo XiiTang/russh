@@ -125,9 +125,7 @@ impl Session {
                             debug!("userauth_success");
                             // Drop the credential as soon as it is no longer needed.
                             self.common.auth_method = None;
-                            self.sender
-                                .send(Reply::AuthSuccess)
-                                .map_err(|_| crate::Error::SendError)?;
+                            super::send_auth_reply(&self.sender, Reply::AuthSuccess)?;
                             enc.state = EncryptedState::InitCompression;
                             if enc.server_compression.is_deferred() {
                                 enc.server_compression.init_decompress(&mut enc.decompress);
@@ -159,12 +157,10 @@ impl Session {
                             }
                             let no_more_methods = remaining_methods.is_empty();
                             self.common.auth_method = None;
-                            self.sender
-                                .send(Reply::AuthFailure {
+                            super::send_auth_reply(&self.sender, Reply::AuthFailure {
                                     proceed_with_methods: remaining_methods,
                                     partial_success,
-                                })
-                                .map_err(|_| crate::Error::SendError)?;
+                                })?;
 
                             // If no other authentication method is allowed by the server, give up.
                             if no_more_methods {
@@ -176,9 +172,7 @@ impl Session {
                                 let prompt = map_err!(String::decode(&mut r))?;
                                 let language = map_err!(String::decode(&mut r))?;
                                 map_err!(ensure_end(&r))?;
-                                self.sender
-                                    .send(Reply::AuthPasswordChange { prompt, language })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                super::send_auth_reply(&self.sender, Reply::AuthPasswordChange { prompt, language })?;
                                 return Ok(());
                             } else if let Some(auth::CurrentRequest::GssapiWithMic) =
                                 auth_request.current
@@ -190,12 +184,10 @@ impl Session {
                                     &self.common.auth_user,
                                     &mut self.common.buffer,
                                 )?;
-                                self.sender
-                                    .send(Reply::AuthGssapiResponse {
+                                super::send_auth_reply(&self.sender, Reply::AuthGssapiResponse {
                                         selected_mechanism,
                                         mic_data,
-                                    })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                    })?;
                                 return Ok(());
                             } else if let Some(auth::CurrentRequest::PublicKey {
                                 ref mut sent_pk_ok,
@@ -241,13 +233,11 @@ impl Session {
                                 map_err!(ensure_end(&r))?;
 
                                 // send challenges to caller
-                                self.sender
-                                    .send(Reply::AuthInfoRequest {
+                                super::send_auth_reply(&self.sender, Reply::AuthInfoRequest {
                                         name,
                                         instructions,
                                         prompts,
-                                    })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                    })?;
 
                                 // wait for response from handler
                                 let responses = loop {
@@ -297,12 +287,10 @@ impl Session {
                                     let len = self.common.buffer.len();
                                     let buf = std::mem::take(&mut self.common.buffer);
 
-                                    self.sender
-                                        .send(Reply::SignRequest {
+                                    super::send_auth_reply(&self.sender, Reply::SignRequest {
                                             key: key.clone(),
                                             data: buf,
-                                        })
-                                        .map_err(|_| crate::Error::SendError)?;
+                                        })?;
                                     self.common.buffer = loop {
                                         match self.receiver.recv().await {
                                             Some(Msg::Signed { data }) => break data[..].to_vec(),
@@ -340,13 +328,11 @@ impl Session {
                                     let len = self.common.buffer.len();
                                     let buf = std::mem::take(&mut self.common.buffer);
 
-                                    self.sender
-                                        .send(Reply::SignRequestCert {
+                                    super::send_auth_reply(&self.sender, Reply::SignRequestCert {
                                             cert: cert.clone(),
                                             hash_alg,
                                             data: buf,
-                                        })
-                                        .map_err(|_| crate::Error::SendError)?;
+                                        })?;
                                     self.common.buffer = loop {
                                         match self.receiver.recv().await {
                                             Some(Msg::Signed { data }) => break data,
@@ -380,9 +366,7 @@ impl Session {
                                     &self.common.auth_user,
                                     &mut self.common.buffer,
                                 )?;
-                                self.sender
-                                    .send(Reply::AuthGssapiToken { token, mic_data })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                super::send_auth_reply(&self.sender, Reply::AuthGssapiToken { token, mic_data })?;
                                 return Ok(());
                             }
                             return Err(crate::Error::Inconsistent.into());
@@ -398,15 +382,13 @@ impl Session {
                                 warn!(
                                     "userauth_gssapi_error major={major_status} minor={minor_status}"
                                 );
-                                self.sender
-                                    .send(Reply::AuthGssapiError {
+                                super::send_auth_reply(&self.sender, Reply::AuthGssapiError {
                                         error: auth::GssapiError::Status {
                                             major_status,
                                             minor_status,
                                             message,
                                         },
-                                    })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                    })?;
                                 return Ok(());
                             }
                             return Err(crate::Error::Inconsistent.into());
@@ -417,11 +399,9 @@ impl Session {
                                 let token = map_err!(Bytes::decode(&mut r))?.to_vec();
                                 map_err!(ensure_end(&r))?;
                                 warn!("userauth_gssapi_errtok ({} bytes)", token.len());
-                                self.sender
-                                    .send(Reply::AuthGssapiError {
+                                super::send_auth_reply(&self.sender, Reply::AuthGssapiError {
                                         error: auth::GssapiError::ErrorToken(token),
-                                    })
-                                    .map_err(|_| crate::Error::SendError)?;
+                                    })?;
                                 return Ok(());
                             }
                             return Err(crate::Error::Inconsistent.into());
@@ -606,8 +586,6 @@ impl Session {
                         }))
                         .await;
                 }
-
-                let _ = self.sender.send(Reply::ChannelOpenFailure);
 
                 client
                     .channel_open_failure(channel_num, reason_code, &descr, &language, self)
@@ -857,6 +835,21 @@ impl Session {
             }
             Some((&msg::CHANNEL_OPEN, mut r)) => {
                 let msg = OpenChannelMessage::parse(&mut r)?;
+                let slot = match self.channel_slots.as_ref().map(|slots| slots.take()).transpose() {
+                    Ok(slot) => slot,
+                    Err(Error::ChannelCapacity { maximum }) => {
+                        let enc = self.common.encrypted.as_mut().ok_or(Error::Inconsistent)?;
+                        let reason = ChannelOpenFailure::ResourceShortage;
+                        msg.fail(&mut enc.write, reason.code() as u8, reason.description().as_bytes())?;
+                        let forwarded = match &msg.typ {
+                            ChannelType::ForwardedTcpIp(route) => Some((route.host_to_connect.as_str(), Some(route.port_to_connect))),
+                            ChannelType::ForwardedStreamLocal(route) => Some((route.socket_path.as_str(), None)),
+                            _ => None,
+                        };
+                        return client.server_channel_open_at_capacity(forwarded, maximum, self).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
                     enc.new_channel_id()
@@ -884,7 +877,7 @@ impl Session {
                 let (mut channel, mut channel_ref) = Channel::new(
                     id,
                     self.inbound_channel_sender.clone(),
-                    channel_params.recipient_maximum_packet_size,
+                    channel_params.recipient_maximum_packet_size.min(self.common.config.maximum_outbound_channel_packet_size),
                     channel_params.recipient_window_size,
                     self.common.config.channel_buffer_size,
                     self.managed_close.clone(),
@@ -897,6 +890,7 @@ impl Session {
                 channel.read_half.inbox = Some(inbox.clone());
                 channel_ref.inbox = Some(inbox);
 
+                channel_ref.handles.as_ref().expect("incoming channels own handles").retain_slot(slot);
                 channel_params._handles = channel_ref.handles.clone();
 
                 let pending = crate::PendingChannelOpen {

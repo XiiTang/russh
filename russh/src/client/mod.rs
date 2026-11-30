@@ -91,7 +91,8 @@ pub struct Session {
     kex: SessionKexState<ClientKex>,
     common: CommonSession<Arc<Config>>,
     receiver: Receiver<Msg>,
-    sender: UnboundedSender<Reply>,
+    sender: Sender<Reply>,
+    channel_slots: Option<Arc<crate::channels::handles::ChannelSlots>>,
     channels: HashMap<ChannelId, ChannelRef>,
     pending_reads: Vec<Vec<u8>>,
     pending_len: u32,
@@ -167,6 +168,15 @@ struct Opening {
     writer: Arc<crate::channels::handles::WriterHold>,
 }
 
+const AUTH_REPLIES: usize = 8;
+
+fn send_auth_reply(sender: &Sender<Reply>, reply: Reply) -> Result<(), Error> {
+    sender.try_send(reply).map_err(|error| match error {
+        tokio::sync::mpsc::error::TrySendError::Full(_) => Error::AuthReplyLimit { maximum: AUTH_REPLIES },
+        tokio::sync::mpsc::error::TrySendError::Closed(_) => Error::SendError,
+    })
+}
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 enum Reply {
@@ -176,7 +186,6 @@ enum Reply {
         proceed_with_methods: MethodSet,
         partial_success: bool,
     },
-    ChannelOpenFailure,
     SignRequest {
         key: ssh_key::PublicKey,
         data: Vec<u8>,
@@ -585,7 +594,9 @@ impl<H: Handler> Drop for PendingSession<H> {
 pub struct Handle<H: Handler> {
     managed_close: Arc<tokio::sync::Notify>,
     sender: Sender<Msg>,
-    receiver: UnboundedReceiver<Reply>,
+    receiver: Receiver<Reply>,
+    channel_slots: Option<Arc<crate::channels::handles::ChannelSlots>>,
+    maximum_outbound_channel_packet_size: u32,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     abort: futures::future::AbortHandle,
     channel_buffer_size: usize,
@@ -917,8 +928,14 @@ impl<H: Handler> Handle<H> {
         {
             return Err(crate::Error::SendError.into());
         }
+        let mut send_failed = false;
         loop {
-            match self.recv_auth_reply().await? {
+            let reply = if send_failed {
+                self.receiver.try_recv().map_err(|_| Error::SendError)?
+            } else {
+                self.recv_auth_reply().await?
+            };
+            match reply {
                 Reply::AuthSuccess => return Ok(AuthResult::Success),
                 Reply::AuthFailure {
                     proceed_with_methods: remaining_methods,
@@ -933,16 +950,22 @@ impl<H: Handler> Handle<H> {
                     selected_mechanism,
                     mic_data,
                 } => {
+                    if send_failed {
+                        continue;
+                    }
                     let step = authenticator
                         .gssapi_step(Some(selected_mechanism), None, mic_data)
                         .await?;
-                    self.send_gssapi_step(step).await?;
+                    send_failed = self.send_gssapi_step(step).await.is_err();
                 }
                 Reply::AuthGssapiToken { token, mic_data } => {
+                    if send_failed {
+                        continue;
+                    }
                     let step = authenticator
                         .gssapi_step(None, Some(token), mic_data)
                         .await?;
-                    self.send_gssapi_step(step).await?;
+                    send_failed = self.send_gssapi_step(step).await.is_err();
                 }
                 Reply::AuthGssapiError { error } => {
                     authenticator.gssapi_error(error).await;
@@ -1035,13 +1058,17 @@ impl<H: Handler> Handle<H> {
     /// A channel's receive queue and its handles' holds, attached to its
     /// engine reference before the OPEN is sent. Dropping the open before its
     /// confirmation lets both holds go, and the engine closes the channel.
-    fn opening(&self, channel_ref: &mut ChannelRef, owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>) -> Opening {
+    fn opening(&self, owner: Option<Arc<dyn std::fmt::Debug + Send + Sync>>) -> Result<(ChannelRef, Opening, Receiver<ChannelMsg>), Error> {
+        let slot = self.channel_slots.as_ref().map(|slots| slots.take()).transpose()?;
+        let (sender, receiver) = channel(self.channel_buffer_size);
+        let mut channel_ref = ChannelRef::new(sender);
         let inbox = crate::channels::inbox::Inbox::new(self.managed_close.clone(), self.channel_buffer_size);
         let (handles, reader, writer) = crate::channels::handles::Handles::new(self.managed_close.clone());
         channel_ref.inbox = Some(inbox.clone());
+        handles.retain_slot(slot);
         if let Some(owner) = owner { handles.retain(owner); }
         channel_ref.handles = Some(handles);
-        Opening { inbox, reader, writer }
+        Ok((channel_ref, Opening { inbox, reader, writer }, receiver))
     }
 
     async fn wait_channel_confirmation(
@@ -1064,7 +1091,7 @@ impl<H: Handler> Handle<H> {
                         write_half: ChannelWriteHalf {
                             id,
                             sender: self.sender.clone(),
-                            max_packet_size,
+                            max_packet_size: max_packet_size.min(self.maximum_outbound_channel_packet_size),
                             window_size: window_size_ref,
                             hold: Some(writer),
                         },
@@ -1159,9 +1186,7 @@ impl<H: Handler> Handle<H> {
     /// Open with the same external owner retained until actual native retirement.
     pub async fn channel_open_session_managed_with_owner(&self, owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>) -> Result<crate::channels::ManagedChannel<Msg>, crate::Error> {
         let guard = crate::channels::managed::CloseGuard::new(self.managed_close.clone());
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let mut channel_ref = ChannelRef::new(sender);
-        let opening = self.opening(&mut channel_ref, owner);
+        let (mut channel_ref, opening, receiver) = self.opening(owner)?;
         channel_ref.managed_close = Some(guard.flag.clone());
         let window_size_ref = channel_ref.window_size().clone();
         self.sender.send(Msg::ChannelOpenSession { channel_ref }).await.map_err(|_|crate::Error::SendError)?;
@@ -1175,9 +1200,7 @@ impl<H: Handler> Handle<H> {
 
     /// Open with the same external owner retained until actual native retirement.
     pub async fn channel_open_session_with_owner(&self, owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let mut channel_ref = ChannelRef::new(sender);
-        let opening = self.opening(&mut channel_ref, owner);
+        let (channel_ref, opening, receiver) = self.opening(owner)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -1194,9 +1217,7 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let mut channel_ref = ChannelRef::new(sender);
-        let opening = self.opening(&mut channel_ref, None);
+        let (channel_ref, opening, receiver) = self.opening(None)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -1238,9 +1259,7 @@ impl<H: Handler> Handle<H> {
         originator_port: u32,
         owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let mut channel_ref = ChannelRef::new(sender);
-        let opening = self.opening(&mut channel_ref, owner);
+        let (channel_ref, opening, receiver) = self.opening(owner)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -1270,9 +1289,7 @@ impl<H: Handler> Handle<H> {
         socket_path: S,
         owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let mut channel_ref = ChannelRef::new(sender);
-        let opening = self.opening(&mut channel_ref, owner);
+        let (channel_ref, opening, receiver) = self.opening(owner)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -1721,7 +1738,7 @@ where
     let sshid = stream.read_ssh_id().await?;
 
     let (handle_sender, session_receiver) = channel(10);
-    let (session_sender, handle_receiver) = unbounded_channel();
+    let (session_sender, handle_receiver) = channel(AUTH_REPLIES);
     if config.maximum_packet_size > 65535 {
         error!(
             "Maximum packet size ({:?}) should not larger than a TCP packet (65535)",
@@ -1729,6 +1746,7 @@ where
         );
     }
     let channel_buffer_size = config.channel_buffer_size;
+    let maximum_outbound_channel_packet_size = config.maximum_outbound_channel_packet_size;
     let mut session = Session::new(
         config.window_size,
         CommonSession {
@@ -1751,6 +1769,7 @@ where
         session_sender,
     );
     let managed_close = session.managed_close.clone();
+    let channel_slots = session.channel_slots.clone();
     session.begin_rekey()?;
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let (abort, registration) = futures::future::AbortHandle::new_pair();
@@ -1767,6 +1786,8 @@ where
             managed_close,
             sender: handle_sender,
             receiver: handle_receiver,
+            channel_slots,
+            maximum_outbound_channel_packet_size,
             abort,
             join,
             channel_buffer_size,
@@ -1813,8 +1834,9 @@ impl Session {
         target_window_size: u32,
         common: CommonSession<Arc<Config>>,
         receiver: Receiver<Msg>,
-        sender: UnboundedSender<Reply>,
+        sender: Sender<Reply>,
     ) -> Self {
+        let channel_slots = common.config.maximum_channels.map(crate::channels::handles::ChannelSlots::new);
         let (priority_sender, priority_receiver) = unbounded_channel();
         let (inbound_channel_sender, inbound_channel_receiver) = channel(10);
         Self {
@@ -1822,6 +1844,7 @@ impl Session {
             common,
             receiver,
             sender,
+            channel_slots,
             kex: SessionKexState::Idle,
             managed_close: Arc::new(tokio::sync::Notify::new()),
             priority_sender,
@@ -2039,8 +2062,10 @@ impl Session {
                         }
                     };
 
-                    // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                    for _ in 1..10 {
+                        if self.kex.active() || self.common.has_any_pending_data() {
+                            break;
+                        }
                         self.drain_priority_msgs()?;
                         match self.receiver.try_recv() {
                             Ok(next) => self.handle_app_msg(AppQueue::Outbound, next)?,
@@ -2064,8 +2089,10 @@ impl Session {
                         None => (),
                     }
 
-                    // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                    for _ in 1..10 {
+                        if self.kex.active() || self.common.has_any_pending_data() {
+                            break;
+                        }
                         self.drain_priority_msgs()?;
                         match self.inbound_channel_receiver.try_recv() {
                             Ok(next) => self.handle_app_msg(AppQueue::Inbound, next)?,
@@ -2804,7 +2831,7 @@ mod tests {
     use std::sync::Arc;
 
     use ssh_encoding::Encode;
-    use tokio::sync::mpsc::{channel, unbounded_channel};
+    use tokio::sync::mpsc::channel;
 
     use super::*;
     use crate::auth::{AuthRequest, Method};
@@ -2831,11 +2858,11 @@ mod tests {
     fn keyboard_interactive_session() -> (
         Session,
         tokio::sync::mpsc::Sender<Msg>,
-        tokio::sync::mpsc::UnboundedReceiver<Reply>,
+        tokio::sync::mpsc::Receiver<Reply>,
     ) {
         let config = Arc::new(Config::default());
         let (sender, receiver) = channel(config.channel_buffer_size);
-        let (reply_sender, reply_receiver) = unbounded_channel();
+        let (reply_sender, reply_receiver) = channel(super::AUTH_REPLIES);
         let auth_request = AuthRequest::new(&Method::KeyboardInteractive {
             submethods: String::new(),
         });
@@ -2884,6 +2911,54 @@ mod tests {
         (session, sender, reply_receiver)
     }
 
+    #[tokio::test]
+    async fn native_auth_reply_queue_refuses_without_waiting() {
+        let (mut session, _, mut replies) = keyboard_interactive_session();
+        let method = Method::GssapiWithMic { mechanism_oids: Vec::new() };
+        session.common.encrypted.as_mut().unwrap().state =
+            EncryptedState::WaitingAuthRequest(AuthRequest::new(&method));
+        let mut packet = vec![msg::USERAUTH_GSSAPI_ERROR];
+        1u32.encode(&mut packet).unwrap();
+        2u32.encode(&mut packet).unwrap();
+        "fixture".encode(&mut packet).unwrap();
+        "en".encode(&mut packet).unwrap();
+        for _ in 0..AUTH_REPLIES {
+            session.process_packet(&mut TestHandler, &packet).await.unwrap();
+        }
+        assert!(matches!(session.process_packet(&mut TestHandler, &packet).await,
+            Err(Error::AuthReplyLimit { maximum: AUTH_REPLIES })));
+        for _ in 0..AUTH_REPLIES {
+            assert!(matches!(replies.try_recv(), Ok(Reply::AuthGssapiError { .. })));
+        }
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn native_channel_slot_follows_pending_open_holds() {
+        let (_, mut handle) = global_forward_fixture();
+        handle.channel_slots = Some(crate::channels::handles::ChannelSlots::new(1));
+        let (native, opening, _reader) = handle.opening(None).unwrap();
+        assert!(matches!(handle.opening(None), Err(Error::ChannelCapacity { maximum: 1 })));
+        drop(opening);
+        assert!(matches!(handle.opening(None), Err(Error::ChannelCapacity { maximum: 1 })));
+        drop(native);
+        assert!(handle.opening(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_keepalive_keeps_one_real_fifo_position() {
+        let (mut session, _) = global_forward_fixture();
+        session.send_keepalive(false).unwrap();
+        assert!(session.open_global_requests.is_empty());
+        session.send_keepalive(true).unwrap();
+        session.send_keepalive(true).unwrap();
+        assert_eq!(session.open_global_requests.len(), 1);
+        session.process_packet(&mut TestHandler, &[msg::REQUEST_FAILURE]).await.unwrap();
+        assert!(session.open_global_requests.is_empty());
+        session.send_keepalive(true).unwrap();
+        assert_eq!(session.open_global_requests.len(), 1);
+    }
+
     fn global_forward_fixture() -> (Session, Handle<TestHandler>) {
         let (mut session, sender, receiver) = keyboard_interactive_session();
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
@@ -2892,6 +2967,8 @@ mod tests {
             managed_close: Arc::new(tokio::sync::Notify::new()),
             sender,
             receiver,
+            channel_slots: session.channel_slots.clone(),
+            maximum_outbound_channel_packet_size: u32::MAX,
             abort,
             join: russh_util::runtime::spawn(async { Ok(()) }),
             channel_buffer_size: 8,
@@ -3075,6 +3152,8 @@ mod tests {
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
         let (abort, _) = futures::future::AbortHandle::new_pair();
         let handle = Handle::<TestHandler> {
+            channel_slots: None,
+            maximum_outbound_channel_packet_size: u32::MAX,
             managed_close: Arc::new(tokio::sync::Notify::new()),
             sender,
             receiver,
@@ -3086,9 +3165,7 @@ mod tests {
         let mut pending = Vec::new();
         for _ in 0..2 {
             let id = session.common.encrypted.as_mut().unwrap().new_channel(65536, 32768);
-            let (sender, receiver) = channel(8);
-            let mut native = ChannelRef::new(sender);
-            let opening = handle.opening(&mut native, None);
+            let (native, opening, receiver) = handle.opening(None).unwrap();
             let window = native.window_size().clone();
             session.channels.insert(id, native);
             pending.push((id, receiver, opening, window));
@@ -3407,7 +3484,7 @@ mod tests {
     fn authenticated_session() -> Session {
         let config = Arc::new(Config::default());
         let (receiver_sender, receiver) = channel(config.channel_buffer_size);
-        let (reply_sender, _) = unbounded_channel();
+        let (reply_sender, _) = channel(super::AUTH_REPLIES);
         let mut session = Session::new(
             config.window_size,
             CommonSession {
@@ -3920,6 +3997,10 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// Maximum total incoming and outgoing channels, including all pending opens.
+    pub maximum_channels: Option<usize>,
+    /// Maximum payload admitted to the channel DATA writers.
+    pub maximum_outbound_channel_packet_size: u32,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -3949,6 +4030,8 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            maximum_channels: None,
+            maximum_outbound_channel_packet_size: u32::MAX,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,
@@ -4128,6 +4211,19 @@ pub trait Handler: Sized + Send {
         reason: ChannelOpenFailure,
         description: &str,
         language: &str,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Reports an incoming open declined by the configured channel limit.
+    /// A forwarded TCP address and port, or a forwarded streamlocal path and
+    /// no port, identifies the listener when one exists.
+    #[allow(unused_variables)]
+    fn server_channel_open_at_capacity(
+        &mut self,
+        forwarded: Option<(&str, Option<u32>)>,
+        maximum: usize,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }

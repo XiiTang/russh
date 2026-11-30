@@ -12,11 +12,40 @@ use std::sync::{
 use tokio::sync::Notify;
 
 #[derive(Debug)]
+pub(crate) struct ChannelSlots {
+    maximum: usize,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl ChannelSlots {
+    pub(crate) fn new(maximum: usize) -> Arc<Self> {
+        Arc::new(Self { maximum, held: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    pub(crate) fn take(self: &Arc<Self>) -> Result<ChannelSlot, crate::Error> {
+        self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            (held < self.maximum).then(|| held + 1)
+        }).map_err(|_| crate::Error::ChannelCapacity { maximum: self.maximum })?;
+        Ok(ChannelSlot(self.clone()))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ChannelSlot(Arc<ChannelSlots>);
+
+impl Drop for ChannelSlot {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Handles {
     reader_released: AtomicBool,
     writer_released: AtomicBool,
     streamed: AtomicBool,
     wake: Arc<Notify>,
+    slot: std::sync::OnceLock<ChannelSlot>,
     retained: std::sync::OnceLock<Arc<dyn std::fmt::Debug + Send + Sync>>,
 }
 
@@ -29,6 +58,7 @@ impl Handles {
             writer_released: AtomicBool::new(false),
             streamed: AtomicBool::new(false),
             wake,
+            slot: std::sync::OnceLock::new(),
             retained: std::sync::OnceLock::new(),
         });
         (
@@ -36,6 +66,12 @@ impl Handles {
             ReaderHold(handles.clone()),
             Arc::new(WriterHold(handles)),
         )
+    }
+
+    pub(crate) fn retain_slot(&self, slot: Option<ChannelSlot>) {
+        if let Some(slot) = slot {
+            assert!(self.slot.set(slot).is_ok(), "one slot belongs to a native channel");
+        }
     }
 
     /// Attach an external owner once; every native and application hold shares it.
