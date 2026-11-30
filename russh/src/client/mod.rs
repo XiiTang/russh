@@ -287,14 +287,14 @@ pub enum Msg {
         responses: Vec<String>,
     },
     AuthGssapiToken {
-        token: Vec<u8>,
+        token: bytes::Bytes,
     },
     AuthGssapiMic {
-        token: Option<Vec<u8>>,
-        mic: Vec<u8>,
+        token: Option<bytes::Bytes>,
+        mic: bytes::Bytes,
     },
     AuthGssapiExchangeComplete {
-        token: Option<Vec<u8>>,
+        token: Option<bytes::Bytes>,
     },
     Signed {
         data: Vec<u8>,

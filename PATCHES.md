@@ -1009,3 +1009,8 @@ The optional transport channel count holds the pending open and the last native 
 The private login queue refuses its ninth outstanding reply instead of waiting on its own consumer. The GSSAPI consumer can finish reading established facts after its sender closes. The ordered login result and the session end keep their existing publication paths. `native_auth_reply_queue_refuses_without_waiting` checks the peer packet producer and preceding replies.
 
 The first outstanding keepalive keeps its FIFO position until a real reply. A no-reply send creates no position. Upstream queues every timer send and resets missed intervals when ordinary traffic arrives. `native_keepalive_keeps_one_real_fifo_position` checks both forms and resumption after disposition.
+
+
+- Client GSSAPI output uses Bytes from its provider through the native enqueue
+  and encode, so a secret backing owner stays live until the encoder takes
+  its bytes. The packet format and the inbound provider data stay unchanged.

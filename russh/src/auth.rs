@@ -188,7 +188,7 @@ pub enum GssapiStep {
     /// The context is not established yet; send `token` to the server and
     /// wait for its next token.
     Continue {
-        token: Vec<u8>,
+        token: bytes::Bytes,
     },
     /// The context is established. `token` is the final output token, if any.
     /// `mic` is the MIC computed over the `mic_data` passed to
@@ -197,8 +197,8 @@ pub enum GssapiStep {
     /// (RFC 4462, Section 3.5); `None` falls back to
     /// `SSH_MSG_USERAUTH_GSSAPI_EXCHANGE_COMPLETE`.
     Complete {
-        token: Option<Vec<u8>>,
-        mic: Option<Vec<u8>>,
+        token: Option<bytes::Bytes>,
+        mic: Option<bytes::Bytes>,
     },
 }
 
