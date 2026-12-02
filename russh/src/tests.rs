@@ -1188,10 +1188,37 @@ pub(crate) mod raw_no_crypto {
         ));
     }
 
-    /// A REQUEST_SUCCESS to tcpip-forward that does not decode is a protocol
-    /// error that ends the session, not the server's REQUEST_FAILURE.
+    #[tokio::test]
+    async fn a_fixed_forward_success_ignores_extra_payload() {
+        let (session, server) = forwarding_success_with_extra_payload().await;
+        assert_eq!(session.tcpip_forward("127.0.0.1", 4001).await.unwrap(), 0);
+        assert_eq!(session.tcpip_forward("127.0.0.1", 4002).await.unwrap(), 0);
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the raw server sees the session end")
+            .unwrap();
+    }
+
+    /// An undecodable allocation result is a protocol error, not a refusal.
     #[tokio::test]
     async fn an_undecodable_forward_success_ends_the_session() {
+        let (session, server) = forwarding_success_with_extra_payload().await;
+        assert!(matches!(
+            session.tcpip_forward("127.0.0.1", 0).await,
+            Err(Error::Disconnect)
+        ));
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the raw server sees the session end")
+            .unwrap();
+    }
+
+    async fn forwarding_success_with_extra_payload() -> (
+        client::Handle<impl client::Handler<Error = Error>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         const MSG_GLOBAL_REQUEST: u8 = 80;
         const MSG_REQUEST_SUCCESS: u8 = 81;
         struct Trusting;
@@ -1244,15 +1271,7 @@ pub(crate) mod raw_no_crypto {
             .await
             .unwrap();
         assert!(session.authenticate_none("raw").await.unwrap().success());
-        assert!(matches!(
-            session.tcpip_forward("127.0.0.1", 0).await,
-            Err(Error::Disconnect)
-        ));
-        drop(session);
-        tokio::time::timeout(Duration::from_secs(3), server)
-            .await
-            .expect("the raw server sees the session end")
-            .unwrap();
+        (session, server)
     }
 
     fn no_crypto_server_config() -> Arc<server::Config> {

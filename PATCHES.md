@@ -150,7 +150,7 @@ implementations add no separate production mechanism.
 | Receive credit / unread sibling stalls | Keep `channels::inbox` and consumption-driven replenishment; upstream `client/encrypted.rs` still replenishes DATA credit on arrival and awaits application delivery. | `client_receive_window` | 96dc9ec |
 | Channel close state | Keep `session::sendable` and sent/received CLOSE state; upstream `Encrypted::eof` and request writers still accept a channel until removal. | session close-state library tests | 0b4c7f5 |
 | Channel-open reply result | Keep the existing accept/reject send result in `ChannelOpenHandleInner`; upstream discards it. Adapt the new upstream window-adjust fixture's accept call. | `managed_channels::a_reply_after_its_session_ended_returns_the_send_failure` | 0b1b252 |
-| Malformed forward success | Keep the native `client/encrypted.rs` reply decoder's error; upstream still turns malformed success into rejection. | `raw_no_crypto::an_undecodable_forward_success_ends_the_session` | 4bcbb7d |
+| Malformed dynamic forward success | Keep the native `client/encrypted.rs` reply decoder's error; upstream still turns malformed success into rejection. | `raw_no_crypto::an_undecodable_forward_success_ends_the_session` | 4bcbb7d |
 | Establishment cancellation | Keep stop/join custody through `PendingSession`; upstream `connect_stream` still spawns before awaiting key exchange without a retained abort owner. | `cancelled_establishment` | 285e5c2 |
 | Handle stop | Keep the existing AbortHandle beside the join; upstream Handle cannot request cancellation while retaining its result. | `stopped_session` (signing held at an explicit barrier; 0.65 abandons refused signatures) | fb68e32 |
 | Graceful channel release and release edges | Keep engine queue fences and ownership through pending data; upstream still queues close from a detached stream-drop task. Preserve its rule that a bare server Channel need not close when dropped. | `channel_release`; release-edge library tests | 2ebba3c, 52aa39a |
@@ -458,7 +458,7 @@ and test-peer ownership corrections carry no additional production mechanism.
 | `585dd71` receive credit | Adapt to upstream's let-chain formatting: `client/encrypted.rs:578-620` still replenishes on arrival and awaits application delivery. | `client_receive_window` |
 | `2d5830f` close state | Keep: `session.rs:287-301` has no sent/received CLOSE state. | session close-state unit tests |
 | `a019216` open reply result | Keep: `lib_inner.rs:596-607` discards the native send result. New upstream peer tests must handle the returned Result. | `managed_channels::a_reply_after_its_session_ended_returns_the_send_failure` |
-| `589b786` malformed forward reply | Keep: `client/encrypted.rs:958-984` converts a malformed success to the same None as rejection. | `raw_no_crypto::an_undecodable_forward_success_ends_the_session` |
+| `589b786` malformed dynamic forward reply | Keep: `client/encrypted.rs:958-984` converts a malformed success to the same None as rejection. | `raw_no_crypto::an_undecodable_forward_success_ends_the_session` |
 | `d2a3313` patch record | Keep as maintenance history; this inventory supersedes its release baseline. | no runtime change |
 | `2e24684` establishment owner | Keep: `client/mod.rs:1219` spawns before establishment completes without an abort owner. | `cancelled_establishment` |
 | `ac22f3b` Handle stop | Keep: `client/mod.rs:309-325` retains only the join, without a stop handle. | `stopped_session` |
@@ -550,15 +550,41 @@ from one that reached nothing after the session ended. Both return
 on the previous commit the old signature returns `()` and the regression does
 not compile.
 
-## An undecodable tcpip-forward success ends the session
+## An undecodable dynamic tcpip-forward success ends the session
 
-A REQUEST_SUCCESS to tcpip-forward whose port did not decode, or that carried
-bytes after it, reached `tcpip_forward` as `None`, the value of the server's
+For tcpip-forward with requested port zero, a REQUEST_SUCCESS whose port did
+not decode or that carried bytes after it reached `tcpip_forward` as `None`, the value of the server's
 REQUEST_FAILURE, so the caller reported a refusal the server never sent. It is
 now a protocol error that ends the session, and `tcpip_forward` returns
 `Disconnect`. Regression:
 `cargo test -p russh --lib an_undecodable_forward_success_ends_the_session`,
 which fails on the previous commit with `RequestDenied`.
+
+## Fixed-port forwarding and EOF admission
+
+Upstream v0.65.4 (`4977b1af`) reads a port if any success payload is present.
+On decode or trailing-data failure it returns the same None as REQUEST_FAILURE.
+Keep the dynamic allocation retirement above. For fixed client requests, save
+allocation mode in the original FIFO entry and complete any success with the
+existing zero sentinel. That is the only new parsing bypass. The SSH packet
+envelope, dispatch errors, native terminal and reply FIFO are unchanged. A
+dropped waiter leaves the original completion position, and no request is
+retried. Server-side forwarding, streamlocal, REQUEST_FAILURE and cancellation
+retain their existing paths. Boundless's SSH forwarding registry uses its saved
+fixed endpoint to publish, match and cancel the grant. The raw test
+`a_fixed_forward_success_ignores_extra_payload` checks a payload with trailing
+bytes and a second successful request. The dynamic regression above uses the
+same payload with requested port zero.
+
+Upstream v0.65.4 `ChannelWriteHalf::eof` awaits a single mpsc send and maps a
+closed queue to SendError. It sends nothing if dropped while waiting for room.
+Keep that exact native queue, message and error, while exposing the mpsc
+reservation and its synchronous spend to Boundless's SSH Channel writer.
+An unspent slot can be dropped with no message; the ordinary eof method
+reserves and spends immediately. No change to data, channel CLOSE, native
+shutdown or retry. The held slot lets the Boundless writer commit the caller's
+original EOF receipt with native enqueue. `eof_reservation_leaves_no_message_until_spent`
+checks queue contention, drop, send and closed-queue refusal.
 
 ## Own the client session until key exchange hands it to Handle (#63)
 
@@ -966,17 +992,20 @@ Error/close/cancellation comparison with upstream:
 - Queue send failure still returns SendError; the new sink receives that same
   admission error rather than a fabricated peer refusal.
 - REQUEST_FAILURE still means RequestDenied in the Handle API. TCP success
-  still returns its decoded allocated port or zero for an empty success;
-  Boundless retains requested-port/range and listener-grant admission checks.
+  decodes a requested allocation as before. For fixed requests the client
+  ignores extra payload and returns its existing zero sentinel. Boundless
+  retains both the requested endpoint and the allocation range check.
 - Original FIFO and queued-message destruction still mean Disconnect. Dropping
   a convenience waiter does not retract dispatch or skip its FIFO position.
 - Packet parsing/dispatch errors and native session result are unchanged. Keep
-  the earlier malformed-forward-success patch (upstream conflates malformed
-  success with refusal); this patch changes neither role's decoder.
+  the earlier malformed dynamic forward success patch, which retires the
+  session for bad allocation payloads. Upstream still conflates such a
+  decoder failure with refusal. Fixed success bypasses that decoder. The
+  reverse server-side decoder keeps its existing behavior.
 
 Native regression `client::tests::global_forward_completion_*` covers all four
 hooks' success/refusal FIFO consumption, queued and dispatched no-reply
-retirement, dispatch admission failure, malformed success, and a departed
+retirement, dispatch admission failure, malformed dynamic allocation success, and a departed
 convenience waiter before the next global reply. Boundless's gated forwarding
 effect tests cover original Terminal completion before normal end and preserve
 listener-grant validation and late-cancellation ownership. Test commands and

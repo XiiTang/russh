@@ -20,6 +20,20 @@ pub use channel_stream::ChannelStream;
 pub(crate) mod managed;
 pub use managed::ManagedChannel;
 
+/// Reserved room for one EOF. Dropping the slot returns its queue room.
+#[must_use]
+pub struct EofSlot<'a, S> {
+    id: ChannelId,
+    permit: tokio::sync::mpsc::Permit<'a, S>,
+}
+
+impl<S: From<(ChannelId, ChannelMsg)>> EofSlot<'_, S> {
+    /// Queue EOF in the reserved slot.
+    pub fn send(self) {
+        self.permit.send((self.id, ChannelMsg::Eof).into());
+    }
+}
+
 /// The existing required-control inbox bound was exceeded. Optional window
 /// credit notifications do not produce this terminal report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -501,8 +515,15 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         Ok(())
     }
 
+    /// Reserve the native queue room before selecting whether to send EOF.
+    pub async fn reserve_eof(&self) -> Result<EofSlot<'_, S>, Error> {
+        let permit = self.sender.reserve().await.map_err(|_| Error::SendError)?;
+        Ok(EofSlot { id: self.id, permit })
+    }
+
     pub async fn eof(&self) -> Result<(), Error> {
-        self.send_msg(ChannelMsg::Eof).await
+        self.reserve_eof().await?.send();
+        Ok(())
     }
 
     pub async fn exit_status(&self, exit_status: u32) -> Result<(), Error> {
@@ -1013,6 +1034,23 @@ mod tests {
             hold: None,
         };
         (write_half, receiver)
+    }
+
+    #[tokio::test]
+    async fn eof_reservation_leaves_no_message_until_spent() {
+        let (writer, mut receiver) = blocked_write_half(64);
+        let mut reserved = Box::pin(writer.reserve_eof());
+        assert!(futures::poll!(reserved.as_mut()).is_pending());
+        receiver.recv().await.unwrap();
+        drop(reserved.await.unwrap());
+        assert!(receiver.try_recv().is_err());
+        writer.reserve_eof().await.unwrap().send();
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            (ChannelId(7), ChannelMsg::Eof)
+        ));
+        drop(receiver);
+        assert!(matches!(writer.reserve_eof().await, Err(Error::SendError)));
     }
 
     #[tokio::test]

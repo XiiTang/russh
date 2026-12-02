@@ -61,6 +61,7 @@ macro_rules! push_packet {
 
 mod channels;
 pub use channels::{
+    EofSlot,
     Channel, ChannelInboxOverflow, ChannelMsg, ChannelReadHalf, ChannelStream, ChannelWriteHalf, ManagedChannel,
 };
 

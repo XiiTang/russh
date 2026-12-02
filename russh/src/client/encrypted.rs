@@ -1008,18 +1008,17 @@ impl Session {
                         map_err!(ensure_end(&r))?;
                         debug!("no-more-sessions@openssh.com requests success");
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        // If a specific port was requested, the reply has no
-                        // data. A reply that cannot be decoded is a protocol
-                        // error, not the server's REQUEST_FAILURE.
-                        let port = if r.is_empty() {
+                    Some(GlobalRequestResponse::TcpIpForward { reply, allocate_port }) => {
+                        // The fixed reply confirms the requested endpoint. Only
+                        // a request for allocation interprets reply data.
+                        let port = if !allocate_port || r.is_empty() {
                             0
                         } else {
                             let port = map_err!(u32::decode(&mut r))?;
                             map_err!(ensure_end(&r))?;
                             port
                         };
-                        let _ = return_channel.send(Some(port));
+                        let _ = reply.send(Some(port));
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
                         map_err!(ensure_end(&r))?;
@@ -1068,8 +1067,8 @@ impl Session {
                     Some(GlobalRequestResponse::NoMoreSessions) => {
                         warn!("no-more-sessions@openssh.com requests failure");
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let _ = return_channel.send(None);
+                    Some(GlobalRequestResponse::TcpIpForward { reply, .. }) => {
+                        let _ = reply.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
                         let _ = return_channel.send(false);

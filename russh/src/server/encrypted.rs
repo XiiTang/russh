@@ -2004,7 +2004,7 @@ impl Session {
                         map_err!(ensure_end(r))?;
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { reply: return_channel, .. }) => {
                         let result = if r.is_finished() {
                             // If a specific port was requested, the reply has no data
                             Some(0)
@@ -2048,7 +2048,7 @@ impl Session {
                     Some(GlobalRequestResponse::Ping(return_channel)) => {
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { reply: return_channel, .. }) => {
                         let _ = return_channel.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
