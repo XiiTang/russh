@@ -1207,13 +1207,8 @@ impl<H: Handler> Handle<H> {
     /// Open a cancellation-owned session channel. An abandoned OPEN is closed
     /// on confirmation; cancellation never waits behind window-blocked data.
     pub async fn channel_open_session_managed(&self) -> Result<crate::channels::ManagedChannel<Msg>, crate::Error> {
-        self.channel_open_session_managed_with_owner(None).await
-    }
-
-    /// Open with the same external owner retained until actual native retirement.
-    pub async fn channel_open_session_managed_with_owner(&self, owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>) -> Result<crate::channels::ManagedChannel<Msg>, crate::Error> {
         let guard = crate::channels::managed::CloseGuard::new(self.managed_close.clone());
-        let (mut channel_ref, opening, receiver) = self.opening(owner)?;
+        let (mut channel_ref, opening, receiver) = self.opening(None)?;
         channel_ref.managed_close = Some(guard.flag.clone());
         let window_size_ref = channel_ref.window_size().clone();
         self.sender.send(Msg::ChannelOpenSession { channel_ref }).await.map_err(|_|crate::Error::SendError)?;
@@ -1222,12 +1217,7 @@ impl<H: Handler> Handle<H> {
     }
 
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        self.channel_open_session_with_owner(None).await
-    }
-
-    /// Open with the same external owner retained until actual native retirement.
-    pub async fn channel_open_session_with_owner(&self, owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, opening, receiver) = self.opening(owner)?;
+        let (channel_ref, opening, receiver) = self.opening(None)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -1307,16 +1297,7 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        self.channel_open_direct_streamlocal_with_owner(socket_path, None).await
-    }
-
-    /// Open with the same external owner retained until actual native retirement.
-    pub async fn channel_open_direct_streamlocal_with_owner<S: Into<String>>(
-        &self,
-        socket_path: S,
-        owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>,
-    ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, opening, receiver) = self.opening(owner)?;
+        let (channel_ref, opening, receiver) = self.opening(None)?;
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -3701,16 +3682,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_released_stream_keeps_its_owner_through_the_fence_and_native_pending_data() {
-        let (mut session, sender, _replies) = keyboard_interactive_session();
-        let channel = released_test_channel(&mut session, &sender, 0);
-        let id = channel.id();
+        let (mut session, handle) = global_forward_fixture();
         let owner = Arc::new(());
         let retired = Arc::downgrade(&owner);
-        channel.retain_owner(owner).unwrap();
+        // The owner attaches where channel_open_direct_tcpip_with_owner attaches it.
+        let (native, opening, receiver) = handle.opening(Some(owner)).unwrap();
+        let window = native.window_size().clone();
+        let id = session.common.encrypted.as_mut().unwrap().new_channel(65536, 32768);
+        session.register_channel(id, native).unwrap();
+        // The peer confirms with no send window, so the data below stays queued.
+        let mut packet = Vec::new();
+        msg::CHANNEL_OPEN_CONFIRMATION.encode(&mut packet).unwrap();
+        id.encode(&mut packet).unwrap();
+        (id.0 + 100).encode(&mut packet).unwrap();
+        0u32.encode(&mut packet).unwrap();
+        32u32.encode(&mut packet).unwrap();
+        session.process_packet(&mut TestHandler, &packet).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
         session.handle_msg(Msg::Channel(id, ChannelMsg::Data {
             data: bytes::Bytes::from_static(b"queued native work"),
         })).unwrap();
-        sender.try_send(Msg::Channel(id, ChannelMsg::Eof)).unwrap();
+        handle.sender.try_send(Msg::Channel(id, ChannelMsg::Eof)).unwrap();
         drop(channel.into_stream());
         session.close_released_channels(|_, window| window).unwrap();
         assert!(session.channels.contains_key(&id));
@@ -3854,20 +3846,38 @@ mod tests {
         assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 0);
     }
 
-    #[tokio::test]
-    async fn a_repeated_open_confirmation_never_lets_writers_queue_past_the_window() {
-        let (mut session, sender, _replies) = keyboard_interactive_session();
-        let channel = released_test_channel(&mut session, &sender, 64);
-        let id = channel.id();
-        // A confirmation for the established channel replaces its window.
+    /// A pending open as the Handle starts one, registered with the session.
+    fn pending_open(
+        session: &mut Session,
+        handle: &Handle<TestHandler>,
+    ) -> (ChannelId, Receiver<ChannelMsg>, Opening, SendCredit) {
+        let (native, opening, receiver) = handle.opening(None).unwrap();
+        let window = native.window_size().clone();
+        let id = session.common.encrypted.as_mut().unwrap().new_channel(65536, 32768);
+        session.register_channel(id, native).unwrap();
+        (id, receiver, opening, window)
+    }
+
+    fn open_confirmation(id: ChannelId, window: u32) -> Vec<u8> {
         let mut packet = Vec::new();
         msg::CHANNEL_OPEN_CONFIRMATION.encode(&mut packet).unwrap();
         id.encode(&mut packet).unwrap();
         (id.0 + 100).encode(&mut packet).unwrap();
-        64u32.encode(&mut packet).unwrap();
+        window.encode(&mut packet).unwrap();
         32u32.encode(&mut packet).unwrap();
-        session.process_packet(&mut TestHandler, &packet).await.unwrap();
+        packet
+    }
 
+    #[tokio::test]
+    async fn a_first_open_confirmation_completes_the_open_with_its_window() {
+        let (mut session, handle) = global_forward_fixture();
+        let (id, receiver, opening, window) = pending_open(&mut session, &handle);
+        session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        assert_eq!(channel.id(), id);
+        assert!(session.common.is_established_channel(id));
+        assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 64);
+        // Writers may queue the confirmed window, and no more.
         let mut write = Box::pin(channel.data_bytes(bytes::Bytes::from(vec![1; 128])));
         assert!(futures::poll!(write.as_mut()).is_pending());
         drop(write);
@@ -3875,6 +3885,40 @@ mod tests {
             session.handle_app_msg(AppQueue::Outbound, queued).unwrap();
         }
         assert!(!session.common.has_any_pending_data());
+        assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 0);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_open_confirmation_ends_the_session() {
+        let (mut session, handle) = global_forward_fixture();
+        let (id, receiver, opening, window) = pending_open(&mut session, &handle);
+        session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
+        let _channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        assert!(matches!(
+            session.process_packet(&mut TestHandler, &open_confirmation(id, 1 << 20)).await,
+            Err(crate::Error::Inconsistent)
+        ));
+        assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 64);
+    }
+
+    #[tokio::test]
+    async fn a_late_open_failure_leaves_the_established_channel_working() {
+        let (mut session, handle) = global_forward_fixture();
+        let (id, receiver, opening, window) = pending_open(&mut session, &handle);
+        session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        let mut failure = vec![msg::CHANNEL_OPEN_FAILURE];
+        id.encode(&mut failure).unwrap();
+        2u32.encode(&mut failure).unwrap();
+        "late".encode(&mut failure).unwrap();
+        "".encode(&mut failure).unwrap();
+        session.process_packet(&mut TestHandler, &failure).await.unwrap();
+        assert!(session.common.is_established_channel(id));
+        assert!(session.channels.contains_key(&id));
+        channel.data_bytes(bytes::Bytes::from_static(b"still open")).await.unwrap();
+        let queued = session.receiver.try_recv().unwrap();
+        session.handle_app_msg(AppQueue::Outbound, queued).unwrap();
+        assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 54);
     }
 
     #[tokio::test]

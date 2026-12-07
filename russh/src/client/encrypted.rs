@@ -511,14 +511,12 @@ impl Session {
                 let msg = ChannelOpenConfirmation::parse(&mut reader)?;
                 map_err!(ensure_end(&reader))?;
                 let local_id = ChannelId(msg.recipient_channel);
-                let before;
 
                 if !self.common.is_pending_channel_open(local_id) {
                     return Err(crate::Error::Inconsistent.into());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
                     if let Some(parameters) = enc.channels.get_mut(&local_id) {
-                        before = parameters.recipient_window_size;
                         parameters.confirm(&msg);
                     } else {
                         // We've not requested this channel, close connection.
@@ -529,12 +527,10 @@ impl Session {
                 };
 
                 if let Some(channel) = self.channels.get(&local_id) {
-                    // Writers' credit moves as the window does, here before any
-                    // WINDOW_ADJUST can add to it. A repeated confirmation
-                    // replaces the window, so it moves by the difference.
-                    let window = msg.initial_window_size;
-                    channel.window_size().grant(window.saturating_sub(before));
-                    channel.window_size().charge(before.saturating_sub(window) as usize);
+                    // Writers' credit starts at the confirmed window, here before
+                    // any WINDOW_ADJUST can add to it. Only a pending channel is
+                    // confirmed, so this runs once per channel.
+                    channel.window_size().grant(msg.initial_window_size);
                     channel
                         .send(ChannelMsg::Open {
                             id: local_id,

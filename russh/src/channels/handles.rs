@@ -113,10 +113,6 @@ impl Drop for ReaderHold {
 pub(crate) struct WriterHold(Arc<Handles>);
 
 impl WriterHold {
-    pub(crate) fn retain(&self, owner: Arc<dyn std::fmt::Debug + Send + Sync>) {
-        self.0.retain(owner);
-    }
-
     pub(crate) fn mark_streamed(&self) {
         self.0.streamed.store(true, Ordering::Release);
     }
