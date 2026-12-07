@@ -2828,11 +2828,6 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-    )] // Test assertions on fixture replies and bytes must fail on unexpected values.
     use std::collections::{HashMap, VecDeque};
     #[cfg(feature = "flate2")]
     use std::io::Write;

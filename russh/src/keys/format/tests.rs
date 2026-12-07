@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used)] // Test assertions on fixture replies and bytes must fail on unexpected values.
 #[cfg(any(feature = "key-ecdsa", feature = "key-encryption"))]
 use ssh_key::Algorithm;
 #[cfg(feature = "key-encryption")]
