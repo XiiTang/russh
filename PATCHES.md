@@ -28,20 +28,42 @@ fixes, at their own check points:
 | --- | --- | --- | --- |
 | zlib StreamEnd inside a packet | Keep; unchanged upstream. | Upstream decompresses the next packet from a finished stream; the patch ends the session with the decode error. | `compression` library tests |
 | Certificate nesting by structure | **Retired**, with upstream's `check_cert_nesting` and its five calls. ssh-key no longer recurses into a certificate CA key, so no depth guard is needed; the substring count refused valid certificates whose key ID repeats `-cert-v01@`. | Upstream refuses such a blob with `CertificateFieldInvalid`; after removal ssh-key refuses a nested CA certificate with its own error, and a valid certificate decodes. | `certificate_key_id_markers_do_not_count_as_nesting`; upstream `deeply_nested_certificate_is_rejected` |
-| Re-key rechecks a changed host key | Keep. Upstream's role (`56299d6`) and algorithm (`84717fc`) checks run first, on re-key too. | A refused re-key key ends the session before new keys protect traffic, as at the first exchange. | `rekey_host_key` tests |
+| Re-key rechecks a changed host key | Keep. Upstream's role (`56299d6`) and algorithm (`84717fc`) checks run first, on re-key too. | Upstream v0.66.1 verifies the re-exchange's signature but skips the `check_server_key` trust hook on re-key (see "A re-exchange checks a changed host key" below); with the patch a refused re-key key ends the session before new keys protect traffic, as at the first exchange. | `rekey_host_key` tests |
 | Send credit at queue admission | **Rework**: credit is granted once at confirmation. The difference accounting for a repeated confirmation is removed, because 0e033c0 ends the session on one. | Upstream debits writer credit before queue admission; a cut-short write keeps its credit here. A repeated confirmation is `Inconsistent`, as upstream. | `a_first_open_confirmation_completes_the_open_with_its_window`, `a_repeated_open_confirmation_ends_the_session`, `a_late_open_failure_leaves_the_established_channel_working`; existing credit tests |
 | Auth wait cut short is Disconnect; `session_ended` hook | Keep. Upstream's `auth_signer_failure` fixture converts its signer error from `russh::Error`, the bound this patch sets; the rest of that file is upstream's. | Upstream returns an empty-method failure on a closed reply stream; the fork returns Disconnect. | `auth_session_end`, `session_end` |
 | Malformed dynamic forward success ends the session | Keep; decodes through `Decoder` and `is_finished`. | Upstream turns a malformed success into a refusal. | `an_undecodable_forward_success_ends_the_session` |
 | Nothing after this side's CLOSE | Keep, composed with 951bfb5: a peer CLOSE goes through `receive_close`, which drops queued output, answers once and removes the channel when both CLOSEs are recorded. Upstream's `close_from_peer` is removed. | Upstream answers a peer CLOSE with CLOSE and removes the channel; the fork does the same and never sends a second CLOSE. | `nothing_follows_this_sides_close`; upstream `peer_close_with_queued_output_ends_channel` |
 | Receive window follows consumption | Keep. | Upstream replenishes on arrival. | `client_receive_window` |
 | Explicit password change; engine-owned managed channels | Keep. The password-change arm decodes through `Decoder`. | Upstream's detached close task on stream drop stays replaced by the engine-owned close. | `password_change_encodes_only_an_explicit_replacement`, `managed_channels` |
-| Graceful close, fences, external owners | **Rework**: only `channel_open_direct_tcpip_with_owner` keeps an external owner. `channel_open_session_with_owner`, `channel_open_session_managed_with_owner`, `channel_open_direct_streamlocal_with_owner` and `Channel::retain_owner` are removed; Boundless never called them. | Unchanged from 0.65: upstream queues close from a detached stream-drop task. | `channel_release`; `a_released_stream_keeps_its_owner_through_the_fence_and_native_pending_data`, now attaching its owner through `Handle::opening` |
-| Owned establishment and stop; open reply send result; `channel_reply` hook | Keep. Because `ChannelOpenHandle::accept` now returns its send result, upstream's tests and examples propagate it (`?`, or `unwrap` in `test_window_adjust`); those lines are the only change to them. | As in 0.65. | `owned_establishment`, `stopped_session`, `channel_reply` |
+| Graceful close, fences, external owners | **Rework**: only `channel_open_direct_tcpip_with_owner` keeps an external owner. `channel_open_session_with_owner`, `channel_open_session_managed_with_owner`, `channel_open_direct_streamlocal_with_owner` and `Channel::retain_owner` are removed; Boundless never called them. | Unchanged from 0.65: upstream queues close from a detached stream-drop task; see "Letting a channel go ends it gracefully" and "External channel ownership through native retirement" below. | `channel_release`; `a_released_stream_keeps_its_owner_through_the_fence_and_native_pending_data`, now attaching its owner through `Handle::opening` |
+| Owned establishment and stop; open reply send result; `channel_reply` hook | Keep. Because `ChannelOpenHandle::accept` now returns its send result, upstream's tests and examples propagate it (`?`, or `unwrap` in `test_window_adjust`); those lines are the only change to them. | As in 0.65; see "Own the client session until key exchange hands it to Handle", "Let a Handle owner stop and read its client session", "Channel-open replies return their send result" and "The handler takes a channel request's reply" below. | `owned_establishment`, `stopped_session`, `channel_reply` |
 | Raw open refusal and auth-method facts; prepaid packet bound | Keep, replayed onto 8900287's removal of `Reply::ChannelOpenFailure`. | Upstream loses the received refusal fields. | three `w1d3_` tests |
-| Forward completion FIFO | Keep, composed with ee04c3b: a global request that wants no reply takes no FIFO position. | Upstream answers no request that wants none, as the fork. | global forward FIFO tests |
-| Fixed-port grants; EOF admission | Keep. | As in 0.65. | fixed-port and EOF tests |
+| Forward completion FIFO | Keep, composed with ee04c3b: a global request that wants no reply takes no FIFO position. | Upstream answers no request that wants none, as the fork; see "Global forwarding completion at the original FIFO" below. | global forward FIFO tests |
+| Fixed-port grants; EOF admission | Keep. | As in 0.65; see "Fixed-port forwarding and EOF admission" below. | fixed-port and EOF tests |
 | Bounded channel and authentication state | Keep both login checks. Upstream's `pending_auth_requests` refuses an unsolicited USERAUTH_FAILURE before the fork's `auth_failure` hook runs; the fork's bounded `send_auth_reply` still caps every queued login reply at eight, because the GSSAPI arms queue while Boundless's provider answers. An incoming channel without handles ends with `Inconsistent` instead of a panic. | Upstream's reply queue is unbounded for the GSSAPI arms; its unsolicited-failure refusal is kept as is. | `native_auth_reply_queue_refuses_without_waiting`, upstream `unsolicited_userauth_failure_is_rejected` |
 | GSSAPI output backing; fixtures and strict Clippy | Keep. Clippy is held to upstream's own CI at v0.66.1 (`cargo clippy -- -D warnings` with no features, the minimal `ring` profile and all features) plus Boundless's feature set, on the library; upstream's tests and examples are not linted, and upstream's code takes no lint edits. The lint repairs earlier rebuilds made in upstream's tests, examples and test modules (34a6027 and the 0.64 strict-Clippy commits) are returned to upstream's text. | No path changes. | the four Clippy runs |
+
+Validation of the 0.66.1 rebuild, Rust 1.97.0, each command run from a
+Boundless checkout with the fork tree as `forks/russh`:
+
+- Tests, at `a626a71` on macOS arm64: `cargo nextest run --workspace
+  --locked` (default features), nextest exit 0, 379 passed, 0 failed; and
+  `cargo nextest run -p russh --no-default-features --features
+  ring,flate2,key-rsa,key-ecdsa,key-encryption,kex-dh,kex-mlkem,cipher-aes-ctr,cipher-aes-gcm,test-support --locked`
+  (Boundless's feature set), nextest exit 0, 337 passed, 0 failed. Both
+  cover every named regression in the table above.
+- `cargo fmt --all -- --check` at `a626a71`: exit 0.
+- Clippy, `-- -D warnings`, on the library as upstream's CI runs it:
+  default features and `--all-features` at `a626a71` on Linux x86-64,
+  exit 0; `-p russh --no-default-features --features ring` and Boundless's
+  feature set at `6259672` on Windows x86-64, exit 0. `6259672` is the
+  replay before `77aa143`; the two differ only in test modules, tests and
+  examples. On Windows, default features and `--all-features` stop at
+  upstream's `large_enum_variant` in `russh-config/src/proxy.rs`, which the
+  fork does not change and upstream's Linux-only CI does not see.
+- Boundless consumer, with `a626a71` pinned: its SSH-selected module tests
+  and SSH real peers pass. The GSSAPI queue-limit peer case and the final
+  pin's results are recorded with the Boundless pin commit.
 
 ## Disconnect observation (Boundless #944)
 
@@ -167,26 +189,9 @@ cancellation, timeout, close, retry and error behavior is preserved except for
 the existing, individually justified changes below. In particular the upstream
 agent failure propagation and post-confirmation refusal remain intact.
 
-Validation of `a626a71` with Rust 1.97.0, each command run from a Boundless
-checkout with this tree as `forks/russh`:
-
-- `cargo nextest run --workspace --locked` on macOS arm64: nextest exit 0,
-  379 passed, 0 failed.
-- `cargo nextest run -p russh --no-default-features --features
-  ring,flate2,key-rsa,key-ecdsa,key-encryption,kex-dh,kex-mlkem,cipher-aes-ctr,cipher-aes-gcm,test-support --locked`
-  (Boundless's feature set) on macOS arm64: nextest exit 0, 337 passed,
-  0 failed. Both runs cover every named regression in the table above.
-- `cargo fmt --all -- --check`: exit 0.
-- Clippy, `-- -D warnings`, on the library as upstream's CI runs it: no
-  features and `--all-features` on Linux x86-64, exit 0; `-p russh
-  --no-default-features --features ring` and Boundless's feature set on
-  Windows x86-64, exit 0. The last two ran on the tree before `77aa143`,
-  whose library code is the same. On Windows the no-features and
-  all-features runs stop at upstream's `large_enum_variant` in
-  `russh-config/src/proxy.rs`, which the fork does not change and upstream's
-  Linux-only CI does not see.
-- Boundless's SSH module tests, its SSH real peers and strict Clippy pass
-  with this pin, and its advisory check reports no russh or rsa advisory.
+Validation is recorded after running the fork regressions and Boundless SSH
+consumer tests; unpublished local pins require the documented local Git fetch
+configuration and do not satisfy the remote fork-publication gate.
 
 ## 0.65.0 rebuild (#416)
 
