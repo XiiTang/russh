@@ -167,9 +167,26 @@ cancellation, timeout, close, retry and error behavior is preserved except for
 the existing, individually justified changes below. In particular the upstream
 agent failure propagation and post-confirmation refusal remain intact.
 
-Validation is recorded after running the fork regressions and Boundless SSH
-consumer tests; unpublished local pins require the documented local Git fetch
-configuration and do not satisfy the remote fork-publication gate.
+Validation of `a626a71` with Rust 1.97.0, each command run from a Boundless
+checkout with this tree as `forks/russh`:
+
+- `cargo nextest run --workspace --locked` on macOS arm64: nextest exit 0,
+  379 passed, 0 failed.
+- `cargo nextest run -p russh --no-default-features --features
+  ring,flate2,key-rsa,key-ecdsa,key-encryption,kex-dh,kex-mlkem,cipher-aes-ctr,cipher-aes-gcm,test-support --locked`
+  (Boundless's feature set) on macOS arm64: nextest exit 0, 337 passed,
+  0 failed. Both runs cover every named regression in the table above.
+- `cargo fmt --all -- --check`: exit 0.
+- Clippy, `-- -D warnings`, on the library as upstream's CI runs it: no
+  features and `--all-features` on Linux x86-64, exit 0; `-p russh
+  --no-default-features --features ring` and Boundless's feature set on
+  Windows x86-64, exit 0. The last two ran on the tree before `77aa143`,
+  whose library code is the same. On Windows the no-features and
+  all-features runs stop at upstream's `large_enum_variant` in
+  `russh-config/src/proxy.rs`, which the fork does not change and upstream's
+  Linux-only CI does not see.
+- Boundless's SSH module tests, its SSH real peers and strict Clippy pass
+  with this pin, and its advisory check reports no russh or rsa advisory.
 
 ## 0.65.0 rebuild (#416)
 
