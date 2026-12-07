@@ -929,7 +929,7 @@ impl Session {
                 channel.read_half.inbox = Some(inbox.clone());
                 channel_ref.inbox = Some(inbox);
 
-                channel_ref.handles.as_ref().expect("incoming channels own handles").retain_slot(slot);
+                channel_ref.handles.as_ref().ok_or(crate::Error::Inconsistent)?.retain_slot(slot);
                 channel_params._handles = channel_ref.handles.clone();
 
                 let pending = crate::PendingChannelOpen {
