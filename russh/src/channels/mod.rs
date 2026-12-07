@@ -1,11 +1,14 @@
+pub(crate) mod handles;
+pub(crate) mod inbox;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
-use crate::{ChannelId, ChannelOpenFailure, Error, Pty, Sig};
+use crate::{ChannelId, Error, Pty, Sig};
 
 pub mod io;
 
@@ -14,6 +17,31 @@ pub use channel_ref::ChannelRef;
 
 mod channel_stream;
 pub use channel_stream::ChannelStream;
+pub(crate) mod managed;
+pub use managed::ManagedChannel;
+
+/// Reserved room for one EOF. Dropping the slot returns its queue room.
+#[must_use]
+pub struct EofSlot<'a, S> {
+    id: ChannelId,
+    permit: tokio::sync::mpsc::Permit<'a, S>,
+}
+
+impl<S: From<(ChannelId, ChannelMsg)>> EofSlot<'_, S> {
+    /// Queue EOF in the reserved slot.
+    pub fn send(self) {
+        self.permit.send((self.id, ChannelMsg::Eof).into());
+    }
+}
+
+/// The existing required-control inbox bound was exceeded. Optional window
+/// credit notifications do not produce this terminal report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("SSH channel inbox controls exceeded the maximum of {maximum}")]
+pub struct ChannelInboxOverflow {
+    /// The selected existing control count, including its native minimum.
+    pub maximum: usize,
+}
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -30,6 +58,13 @@ pub enum ChannelMsg {
     ExtendedData {
         data: Bytes,
         ext: u32,
+    },
+    /// Data a session handle sends outside the channel's writers, which the
+    /// engine charges to their credit when it takes it.
+    #[doc(hidden)]
+    HandleData {
+        data: Bytes,
+        ext: Option<u32>,
     },
     Eof,
     Close,
@@ -110,33 +145,110 @@ pub enum ChannelMsg {
     Success,
     /// (server only)
     Failure,
-    OpenFailure(ChannelOpenFailure),
+    OpenFailure(crate::RemoteChannelOpenFailureInfo),
+    /// The inbox's required controls exceeded its existing bound. Reported
+    /// once after messages already accepted into the inbox, before input ends.
+    InboxOverflow(ChannelInboxOverflow),
 }
 
+/// The credit a channel's writers may still hand to the session: the peer's
+/// window, less what was admitted to the session queue and not yet sent.
+///
+/// It moves only where its owner changes: [`SendCredit::admit`] debits a
+/// writer's chunk in the same synchronous step that its queue permit sends
+/// it, [`SendCredit::charge`] debits data handed to the engine outside the
+/// writers, and [`SendCredit::grant`] credits what the peer's window grows by. A
+/// write cut short before its permit sends keeps nothing, and the engine,
+/// which sends no byte beyond the window it keeps itself, never overwrites
+/// it: credit it already debited for queued data is never counted twice.
 #[derive(Clone, Debug)]
-pub(crate) struct WindowSizeRef {
-    value: Arc<Mutex<u32>>,
+pub(crate) struct SendCredit {
+    // Below zero when the engine took data outside the writers beyond it.
+    value: Arc<std::sync::Mutex<i64>>,
     notifier: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 }
 
-impl WindowSizeRef {
+impl SendCredit {
     pub(crate) fn new(initial: u32) -> Self {
-        let notifier = Arc::new(Notify::new());
         Self {
-            value: Arc::new(Mutex::new(initial)),
-            notifier,
+            value: Arc::new(std::sync::Mutex::new(i64::from(initial))),
+            notifier: Arc::new(Notify::new()),
+            closed: Arc::default(),
         }
     }
 
-    pub(crate) async fn grow(&self, amount: u32) {
-        let mut value = self.value.lock().await;
-        *value = value.saturating_add(amount);
-        drop(value);
-        self.notifier.notify_one();
+    fn value(&self) -> std::sync::MutexGuard<'_, i64> {
+        self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn subscribe(&self) -> Arc<Notify> {
-        Arc::clone(&self.notifier)
+    /// Credits what the peer's window grew by.
+    pub(crate) fn grant(&self, amount: u32) {
+        {
+            let mut value = self.value();
+            *value = value.saturating_add(i64::from(amount)).min(i64::from(u32::MAX));
+        }
+        self.notifier.notify_waiters();
+    }
+
+    /// Debits data handed to the engine without a writer's admission. On a
+    /// channel already closing the engine discards it; that channel sends
+    /// nothing more, so its credit is never read again.
+    pub(crate) fn charge(&self, bytes: usize) {
+        let mut value = self.value();
+        *value = value.saturating_sub(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// Wakes a stream writer waiting on a channel that can no longer receive credit.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notifier.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Waits until there is credit to admit, taking none.
+    pub(crate) async fn ready(&self) {
+        self.wait_for_credit(false).await;
+    }
+
+    /// The stream writer also wakes when its channel closes.
+    pub(crate) async fn ready_or_closed(&self) {
+        self.wait_for_credit(true).await;
+    }
+
+    async fn wait_for_credit(&self, wake_on_close: bool) {
+        loop {
+            let notified = self.notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if (wake_on_close && self.is_closed()) || *self.value() > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Admits up to `len` bytes, at most `max_packet_size` of them: `send`
+    /// hands the admitted length to the session queue through a permit it
+    /// already holds, under the same lock that debits it. Returns 0, without
+    /// calling `send`, when another writer took the credit first.
+    pub(crate) fn admit(&self, len: usize, max_packet_size: u32, send: impl FnOnce(usize)) -> usize {
+        let mut value = self.value();
+        let available = usize::try_from((*value).max(0)).unwrap_or(usize::MAX);
+        let admitted = available.min(max_packet_size as usize).min(len);
+        if admitted > 0 {
+            *value -= admitted as i64;
+            send(admitted);
+        }
+        admitted
+    }
+
+    fn writable(&self, max_packet_size: u32) -> usize {
+        let available = usize::try_from((*self.value()).max(0)).unwrap_or(usize::MAX);
+        available.min(max_packet_size as usize)
     }
 }
 
@@ -145,6 +257,8 @@ impl WindowSizeRef {
 /// Allows you to read from a channel without borrowing the session
 pub struct ChannelReadHalf {
     pub(crate) receiver: Receiver<ChannelMsg>,
+    pub(crate) inbox: Option<Arc<inbox::Inbox>>,
+    pub(crate) _hold: Option<handles::ReaderHold>,
 }
 
 impl std::fmt::Debug for ChannelReadHalf {
@@ -153,10 +267,21 @@ impl std::fmt::Debug for ChannelReadHalf {
     }
 }
 
+impl Drop for ChannelReadHalf {
+    fn drop(&mut self) { if let Some(inbox) = &self.inbox { inbox.close_reader(); } }
+}
+
 impl ChannelReadHalf {
+    pub(crate) fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<ChannelMsg>> {
+        match &self.inbox { Some(inbox) => inbox.poll_recv(cx), None => self.receiver.poll_recv(cx) }
+    }
+    pub(crate) fn close(&mut self) {
+        if let Some(inbox) = &self.inbox { inbox.close_reader(); }
+        self.receiver.close();
+    }
     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
     pub async fn wait(&mut self) -> Option<ChannelMsg> {
-        self.receiver.recv().await
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
@@ -179,7 +304,8 @@ pub struct ChannelWriteHalf<Send: From<(ChannelId, ChannelMsg)>> {
     pub(crate) id: ChannelId,
     pub(crate) sender: Sender<Send>,
     pub(crate) max_packet_size: u32,
-    pub(crate) window_size: WindowSizeRef,
+    pub(crate) window_size: SendCredit,
+    pub(crate) hold: Option<Arc<handles::WriterHold>>,
 }
 
 impl<S: From<(ChannelId, ChannelMsg)>> std::fmt::Debug for ChannelWriteHalf<S> {
@@ -194,8 +320,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
     /// Returns the min between the maximum packet size and the
     /// remaining window size in the channel.
     pub async fn writable_packet_size(&self) -> usize {
-        self.max_packet_size
-            .min(*self.window_size.value.lock().await) as usize
+        self.window_size.writable(self.max_packet_size)
     }
 
     pub fn id(&self) -> ChannelId {
@@ -361,51 +486,44 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         Ok(())
     }
 
-    async fn reserve_writable_chunk(&self, remaining: usize) -> Result<usize, Error> {
-        if self.max_packet_size == 0 {
-            return Err(Error::Inconsistent);
-        }
-        loop {
-            let mut window_size = self.window_size.value.lock().await;
-            let writable = (self.max_packet_size as usize)
-                .min(*window_size as usize)
-                .min(remaining);
-            if writable > 0 {
-                *window_size -= writable as u32;
-                if *window_size > 0 {
-                    self.window_size.notifier.notify_one();
-                }
-                return Ok(writable);
-            }
-            let notified = self.window_size.notifier.notified();
-            drop(window_size);
-            notified.await;
-        }
-    }
-
+    /// Sends `data` chunk by chunk. Each chunk waits for credit, then for room
+    /// in the session queue, holding neither while it waits for the other,
+    /// and takes its credit only in the step its permit sends it.
     async fn send_bytes(&self, ext: Option<u32>, data: Bytes) -> Result<(), Error> {
         if data.is_empty() {
             return Ok(());
         }
+        if self.max_packet_size == 0 {
+            return Err(Error::Inconsistent);
+        }
 
         let mut offset = 0;
         while offset < data.len() {
-            let writable = self.reserve_writable_chunk(data.len() - offset).await?;
-            let end = offset + writable;
-            let chunk = data.slice(offset..end);
-            let msg = match ext {
-                None => ChannelMsg::Data { data: chunk },
-                Some(ext) => ChannelMsg::ExtendedData { data: chunk, ext },
-            };
-            self.send_msg(msg).await?;
-            offset = end;
+            self.window_size.ready().await;
+            let permit = self.sender.reserve().await.map_err(|_| Error::SendError)?;
+            let start = offset;
+            offset += self.window_size.admit(data.len() - start, self.max_packet_size, |len| {
+                let chunk = data.slice(start..start + len);
+                let msg = match ext {
+                    None => ChannelMsg::Data { data: chunk },
+                    Some(ext) => ChannelMsg::ExtendedData { data: chunk, ext },
+                };
+                permit.send((self.id, msg).into());
+            });
         }
 
         Ok(())
     }
 
+    /// Reserve the native queue room before selecting whether to send EOF.
+    pub async fn reserve_eof(&self) -> Result<EofSlot<'_, S>, Error> {
+        let permit = self.sender.reserve().await.map_err(|_| Error::SendError)?;
+        Ok(EofSlot { id: self.id, permit })
+    }
+
     pub async fn eof(&self) -> Result<(), Error> {
-        self.send_msg(ChannelMsg::Eof).await
+        self.reserve_eof().await?.send();
+        Ok(())
     }
 
     pub async fn exit_status(&self, exit_status: u32) -> Result<(), Error> {
@@ -436,11 +554,11 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         io::ChannelTx::new(
             self.sender.clone(),
             self.id,
-            self.window_size.value.clone(),
-            self.window_size.subscribe(),
+            self.window_size.clone(),
             self.max_packet_size,
             ext,
         )
+        .holding(self.hold.clone())
     }
 }
 
@@ -467,15 +585,18 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
         max_packet_size: u32,
         window_size: u32,
         channel_buffer_size: usize,
+        wake: Arc<Notify>,
     ) -> (Self, ChannelRef) {
         let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
-        let window_size = WindowSizeRef::new(window_size);
-        let read_half = ChannelReadHalf { receiver: rx };
+        let window_size = SendCredit::new(window_size);
+        let (handles, reader, writer) = handles::Handles::new(wake);
+        let read_half = ChannelReadHalf { receiver: rx, inbox: None, _hold: Some(reader) };
         let write_half = ChannelWriteHalf {
             id,
             sender,
             max_packet_size,
             window_size: window_size.clone(),
+            hold: Some(writer),
         };
 
         (
@@ -486,6 +607,9 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
             ChannelRef {
                 sender: tx,
                 window_size,
+                managed_close: None,
+                inbox: None,
+                handles: Some(handles),
             },
         )
     }
@@ -661,16 +785,22 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     /// Consume the [`Channel`] to produce a bidirectionnal stream,
     /// sending and receiving [`ChannelMsg::Data`] as `AsyncRead` + `AsyncWrite`.
     pub fn into_stream(self) -> ChannelStream<S> {
+        self.stream_with_close(None)
+    }
+    fn stream_with_close(self, close: Option<managed::CloseGuard>) -> ChannelStream<S> {
+        if let Some(hold) = &self.write_half.hold {
+            hold.mark_streamed();
+        }
         ChannelStream::new(
             io::ChannelTx::new(
                 self.write_half.sender.clone(),
                 self.write_half.id,
-                self.write_half.window_size.value.clone(),
-                self.write_half.window_size.subscribe(),
+                self.write_half.window_size.clone(),
                 self.write_half.max_packet_size,
                 None,
-            ),
-            io::ChannelRx::new(io::ChannelCloseOnDrop(self), None),
+            )
+            .holding(self.write_half.hold.clone()),
+            io::ChannelRx::new(io::ChannelCloseOnDrop(self, close), None),
         )
     }
 
@@ -699,19 +829,32 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     }
 }
 
+/// Client channel lifetime ownership is shared with its existing native holds.
+impl Channel<crate::client::Msg> {
+    /// Keep an admitted external owner through application release and native
+    /// retirement. Called once, before an incoming channel's acceptance.
+    pub fn retain_owner(&self, owner: Arc<dyn std::fmt::Debug + Send + Sync>) -> Result<(), crate::Error> {
+        self.write_half.hold.as_ref().ok_or(crate::Error::Inconsistent)?.retain(owner);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)] // Test assertions on fixture replies and bytes must fail on unexpected values.
     use tokio::sync::mpsc;
 
     use super::*;
 
-    fn test_write_half(
-        window_size: WindowSizeRef,
-        max_packet_size: u32,
-    ) -> (
+    type WriteFixture = (
         ChannelWriteHalf<(ChannelId, ChannelMsg)>,
         mpsc::Receiver<(ChannelId, ChannelMsg)>,
-    ) {
+    );
+
+    fn test_write_half(
+        window_size: SendCredit,
+        max_packet_size: u32,
+    ) -> WriteFixture {
         let (sender, receiver) = mpsc::channel(8);
         (
             ChannelWriteHalf {
@@ -719,6 +862,7 @@ mod tests {
                 sender,
                 max_packet_size,
                 window_size,
+                hold: None,
             },
             receiver,
         )
@@ -727,7 +871,7 @@ mod tests {
     #[tokio::test]
     async fn data_bytes_sends_one_owned_message_when_window_permits() {
         let payload = Bytes::from_static(b"owned data");
-        let (write_half, mut receiver) = test_write_half(WindowSizeRef::new(1024), 1024);
+        let (write_half, mut receiver) = test_write_half(SendCredit::new(1024), 1024);
 
         write_half.data_bytes(payload.clone()).await.unwrap();
 
@@ -743,7 +887,7 @@ mod tests {
     #[tokio::test]
     async fn data_bytes_splits_by_max_packet_size_without_copying() {
         let payload = Bytes::from_static(b"abcdefghij");
-        let (write_half, mut receiver) = test_write_half(WindowSizeRef::new(1024), 4);
+        let (write_half, mut receiver) = test_write_half(SendCredit::new(1024), 4);
 
         write_half.data_bytes(payload.clone()).await.unwrap();
 
@@ -766,7 +910,7 @@ mod tests {
     #[tokio::test]
     async fn extended_data_bytes_preserves_extension_code() {
         let payload = Bytes::from_static(b"stderr");
-        let (write_half, mut receiver) = test_write_half(WindowSizeRef::new(1024), 1024);
+        let (write_half, mut receiver) = test_write_half(SendCredit::new(1024), 1024);
 
         write_half
             .extended_data_bytes(1, payload.clone())
@@ -785,7 +929,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_bytes_empty_payload_sends_nothing() {
-        let (write_half, mut receiver) = test_write_half(WindowSizeRef::new(1024), 1024);
+        let (write_half, mut receiver) = test_write_half(SendCredit::new(1024), 1024);
 
         write_half.data_bytes(Bytes::new()).await.unwrap();
 
@@ -794,7 +938,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_bytes_waits_for_window_update() {
-        let window_size = WindowSizeRef::new(0);
+        let window_size = SendCredit::new(0);
         let (write_half, mut receiver) = test_write_half(window_size.clone(), 1024);
         let send = tokio::spawn(async move {
             write_half
@@ -806,7 +950,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!send.is_finished());
 
-        window_size.grow(1024).await;
+        window_size.grant(1024);
         send.await.unwrap();
 
         match receiver.recv().await.unwrap() {
@@ -818,8 +962,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn losing_the_channel_wakes_a_stream_writer_waiting_for_credit() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::oneshot;
+
+        let (sender, _receiver) = mpsc::channel::<(ChannelId, ChannelMsg)>(1);
+        let (channel, reference) =
+            Channel::new(ChannelId(9), sender, 1024, 0, 1, Default::default());
+        let (entered, waiting) = oneshot::channel();
+        let mut stream_writer = Box::pin(channel.make_writer());
+        let writer = tokio::spawn(async move {
+            let mut write = Box::pin(stream_writer.write(b"needs credit"));
+            assert!(futures::poll!(write.as_mut()).is_pending());
+            entered.send(()).unwrap();
+            write.await.unwrap_err().kind()
+        });
+
+        waiting.await.unwrap();
+        drop(reference);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+                .await
+                .unwrap()
+                .unwrap(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        // The native channel sender still waits for credit under its caller's stop.
+        let mut send = Box::pin(channel.data_bytes(Bytes::from_static(b"needs credit")));
+        assert!(futures::poll!(send.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
     async fn data_bytes_rejects_zero_max_packet_size() {
-        let (write_half, mut receiver) = test_write_half(WindowSizeRef::new(1024), 0);
+        let (write_half, mut receiver) = test_write_half(SendCredit::new(1024), 0);
 
         let result = write_half.data_bytes(Bytes::from_static(b"owned")).await;
 
@@ -831,7 +1007,7 @@ mod tests {
     async fn channel_data_bytes_forwards_to_write_half() {
         let (sender, mut receiver) = mpsc::channel(8);
         let (channel, _reference) =
-            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
+            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8, Default::default());
 
         channel.data_bytes(Bytes::from_static(b"channel")).await.unwrap();
 
@@ -841,5 +1017,84 @@ mod tests {
             }
             msg => panic!("unexpected message: {msg:?}"),
         }
+    }
+
+    /// A write half whose session queue holds one message, already taken by
+    /// `blocker`, so the next send waits for room.
+    fn blocked_write_half(
+        credit: u32,
+    ) -> WriteFixture {
+        let (sender, receiver) = mpsc::channel(1);
+        sender.try_send((ChannelId(1), ChannelMsg::Eof)).unwrap();
+        let write_half = ChannelWriteHalf {
+            id: ChannelId(7),
+            sender,
+            max_packet_size: 1024,
+            window_size: SendCredit::new(credit),
+            hold: None,
+        };
+        (write_half, receiver)
+    }
+
+    #[tokio::test]
+    async fn eof_reservation_leaves_no_message_until_spent() {
+        let (writer, mut receiver) = blocked_write_half(64);
+        let mut reserved = Box::pin(writer.reserve_eof());
+        assert!(futures::poll!(reserved.as_mut()).is_pending());
+        receiver.recv().await.unwrap();
+        drop(reserved.await.unwrap());
+        assert!(receiver.try_recv().is_err());
+        writer.reserve_eof().await.unwrap().send();
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            (ChannelId(7), ChannelMsg::Eof)
+        ));
+        drop(receiver);
+        assert!(matches!(writer.reserve_eof().await, Err(Error::SendError)));
+    }
+
+    #[tokio::test]
+    async fn a_write_cut_short_before_the_queue_takes_it_keeps_its_credit() {
+        let (write_half, mut receiver) = blocked_write_half(64);
+
+        let mut cut = Box::pin(write_half.data_bytes(Bytes::from(vec![1; 32])));
+        assert!(futures::poll!(cut.as_mut()).is_pending());
+        drop(cut);
+        assert_eq!(write_half.writable_packet_size().await, 64);
+
+        // A follow-up write can use the whole window.
+        receiver.recv().await.unwrap();
+        write_half.data_bytes(Bytes::from(vec![2; 64])).await.unwrap();
+        match receiver.recv().await.unwrap() {
+            (ChannelId(7), ChannelMsg::Data { data }) => assert_eq!(data.len(), 64),
+            msg => panic!("unexpected message: {msg:?}"),
+        }
+        assert_eq!(write_half.writable_packet_size().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_pending_async_write_takes_nothing_until_the_queue_takes_its_buffer() {
+        use tokio::io::AsyncWriteExt;
+        let (write_half, mut receiver) = blocked_write_half(64);
+        let mut writer = Box::pin(write_half.make_writer());
+
+        assert!(futures::poll!(Box::pin(writer.write(b"first"))).is_pending());
+        assert_eq!(write_half.writable_packet_size().await, 64);
+        // Retried with another buffer, the write sends that buffer.
+        receiver.recv().await.unwrap();
+        assert_eq!(writer.write(b"second").await.unwrap(), 6);
+        match receiver.recv().await.unwrap() {
+            (ChannelId(7), ChannelMsg::Data { data }) => assert_eq!(data.as_ref(), b"second"),
+            msg => panic!("unexpected message: {msg:?}"),
+        }
+        assert_eq!(write_half.writable_packet_size().await, 58);
+
+        // A shutdown after a pending write sends only EOF.
+        write_half.sender.try_send((ChannelId(1), ChannelMsg::Eof)).unwrap();
+        assert!(futures::poll!(Box::pin(writer.write(b"third"))).is_pending());
+        receiver.recv().await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(matches!(receiver.recv().await.unwrap(), (ChannelId(7), ChannelMsg::Eof)));
+        assert_eq!(write_half.writable_packet_size().await, 58);
     }
 }

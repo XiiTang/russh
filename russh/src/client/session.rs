@@ -112,7 +112,7 @@ impl Session {
         terminal_modes: &[(Pty, u32)],
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 map_err!(msg::CHANNEL_REQUEST.encode(&mut enc.write))?;
@@ -160,7 +160,7 @@ impl Session {
         x11_screen_number: u32,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -185,7 +185,7 @@ impl Session {
         variable_value: &str,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -206,7 +206,7 @@ impl Session {
         channel: ChannelId,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -226,7 +226,7 @@ impl Session {
         command: &[u8],
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -244,7 +244,7 @@ impl Session {
 
     pub fn signal(&mut self, channel: ChannelId, signal: Sig) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -264,7 +264,7 @@ impl Session {
         name: &str,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -287,7 +287,7 @@ impl Session {
         pix_height: u32,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -307,10 +307,18 @@ impl Session {
     /// Requests a TCP/IP forwarding from the server
     ///
     /// If `reply_channel` is not None, sets want_reply and returns the server's response via the channel,
-    /// [`Some<u32>`] for a success message with port, or [`None`] for failure
+    /// [`Some<u32>`] for success (zero for a fixed-port request), or [`None`] for failure
     pub fn tcpip_forward(
         &mut self,
         reply_channel: Option<oneshot::Sender<Option<u32>>>,
+        address: &str,
+        port: u32,
+    ) -> Result<(), crate::Error> {
+        self.tcpip_forward_reply(reply_channel.map(super::ForwardReply::from), address, port)
+    }
+    pub(super) fn tcpip_forward_reply(
+        &mut self,
+        reply_channel: Option<super::ForwardReply<Option<u32>>>,
         address: &str,
         port: u32,
     ) -> Result<(), crate::Error> {
@@ -318,7 +326,10 @@ impl Session {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
                 self.open_global_requests.push_back(
-                    crate::session::GlobalRequestResponse::TcpIpForward(reply_channel),
+                    crate::session::GlobalRequestResponse::TcpIpForward {
+                        reply: reply_channel,
+                        allocate_port: port == 0,
+                    },
                 );
             }
             push_packet!(enc.write, {
@@ -339,6 +350,14 @@ impl Session {
     pub fn cancel_tcpip_forward(
         &mut self,
         reply_channel: Option<oneshot::Sender<bool>>,
+        address: &str,
+        port: u32,
+    ) -> Result<(), crate::Error> {
+        self.cancel_tcpip_forward_reply(reply_channel.map(super::ForwardReply::from), address, port)
+    }
+    pub(super) fn cancel_tcpip_forward_reply(
+        &mut self,
+        reply_channel: Option<super::ForwardReply<bool>>,
         address: &str,
         port: u32,
     ) -> Result<(), crate::Error> {
@@ -369,6 +388,13 @@ impl Session {
         reply_channel: Option<oneshot::Sender<bool>>,
         socket_path: &str,
     ) -> Result<(), crate::Error> {
+        self.streamlocal_forward_reply(reply_channel.map(super::ForwardReply::from), socket_path)
+    }
+    pub(super) fn streamlocal_forward_reply(
+        &mut self,
+        reply_channel: Option<super::ForwardReply<bool>>,
+        socket_path: &str,
+    ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
@@ -393,6 +419,16 @@ impl Session {
     pub fn cancel_streamlocal_forward(
         &mut self,
         reply_channel: Option<oneshot::Sender<bool>>,
+        socket_path: &str,
+    ) -> Result<(), crate::Error> {
+        self.cancel_streamlocal_forward_reply(
+            reply_channel.map(super::ForwardReply::from),
+            socket_path,
+        )
+    }
+    pub(super) fn cancel_streamlocal_forward_reply(
+        &mut self,
+        reply_channel: Option<super::ForwardReply<bool>>,
         socket_path: &str,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted {
@@ -441,14 +477,18 @@ impl Session {
     }
 
     pub fn send_keepalive(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::Keepalive);
+        if want_reply && self.open_global_requests.iter().any(|entry| matches!(entry, crate::session::GlobalRequestResponse::Keepalive)) {
+            return Ok(());
+        }
         if let Some(ref mut enc) = self.common.encrypted {
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "keepalive@openssh.com".encode(&mut enc.write)?;
                 (want_reply as u8).encode(&mut enc.write)?;
             });
+            if want_reply {
+                self.open_global_requests.push_back(crate::session::GlobalRequestResponse::Keepalive);
+            }
         }
         Ok(())
     }
@@ -520,10 +560,38 @@ impl Session {
         channel: ChannelId,
         data: impl Into<bytes::Bytes>,
     ) -> Result<(), crate::Error> {
+        let data = data.into();
+        self.charge(channel, data.len());
+        self.admitted_data(channel, None, data)
+    }
+
+    /// Debits the channel writers' credit for data taken outside them.
+    pub(crate) fn charge(&self, channel: ChannelId, bytes: usize) {
+        if let Some(chan) = self.channels.get(&channel) {
+            chan.window_size().charge(bytes);
+        }
+    }
+
+    /// Sends data whose credit is already taken.
+    pub(crate) fn admitted_data(
+        &mut self,
+        channel: ChannelId,
+        ext: Option<u32>,
+        data: bytes::Bytes,
+    ) -> Result<(), crate::Error> {
         let is_rekeying = self.kex.active();
         let common = &mut self.common;
         if let Some(enc) = common.encrypted.as_mut() {
-            enc.data_with_writer(&mut common.packet_writer, channel, data, is_rekeying)
+            match ext {
+                None => enc.data_with_writer(&mut common.packet_writer, channel, data, is_rekeying),
+                Some(ext) => enc.extended_data_with_writer(
+                    &mut common.packet_writer,
+                    channel,
+                    ext,
+                    data,
+                    is_rekeying,
+                ),
+            }
         } else {
             unreachable!()
         }
@@ -551,19 +619,9 @@ impl Session {
         ext: u32,
         data: impl Into<bytes::Bytes>,
     ) -> Result<(), crate::Error> {
-        let is_rekeying = self.kex.active();
-        let common = &mut self.common;
-        if let Some(enc) = common.encrypted.as_mut() {
-            enc.extended_data_with_writer(
-                &mut common.packet_writer,
-                channel,
-                ext,
-                data,
-                is_rekeying,
-            )
-        } else {
-            unreachable!()
-        }
+        let data = data.into();
+        self.charge(channel, data.len());
+        self.admitted_data(channel, Some(ext), data)
     }
 
     pub fn agent_forward(
@@ -572,7 +630,7 @@ impl Session {
         want_reply: bool,
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = crate::session::sendable(&enc.channels, channel)
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;

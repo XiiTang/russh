@@ -167,7 +167,10 @@ impl AuthResult {
 }
 
 pub trait Signer: Sized {
-    type Error: From<crate::SendError>;
+    /// Also what the authentication that asked for the signature ends with:
+    /// `Error::SendError` for a request the session never took, and
+    /// `Error::Disconnect` when the session ended while it waited.
+    type Error: From<crate::Error>;
 
     fn auth_sign(
         &mut self,
@@ -184,7 +187,7 @@ pub enum GssapiStep {
     /// The context is not established yet; send `token` to the server and
     /// wait for its next token.
     Continue {
-        token: Vec<u8>,
+        token: bytes::Bytes,
     },
     /// The context is established. `token` is the final output token, if any.
     /// `mic` is the MIC computed over the `mic_data` passed to
@@ -193,8 +196,8 @@ pub enum GssapiStep {
     /// (RFC 4462, Section 3.5); `None` falls back to
     /// `SSH_MSG_USERAUTH_GSSAPI_EXCHANGE_COMPLETE`.
     Complete {
-        token: Option<Vec<u8>>,
-        mic: Option<Vec<u8>>,
+        token: Option<bytes::Bytes>,
+        mic: Option<bytes::Bytes>,
     },
 }
 
@@ -216,7 +219,10 @@ pub enum GssapiError {
 }
 
 pub trait GssapiAuthenticator: Sized {
-    type Error: From<crate::SendError>;
+    /// Also what the authentication ends with: `Error::SendError` for a
+    /// message the session never took, and `Error::Disconnect` when the
+    /// session ended while it waited.
+    type Error: From<crate::Error>;
 
     /// Advance the GSSAPI security context.
     ///
@@ -249,6 +255,19 @@ pub enum AgentAuthError {
     Send(#[from] crate::SendError),
     #[error(transparent)]
     Key(#[from] crate::keys::Error),
+    /// The session ended while the authentication waited for its reply.
+    #[error(transparent)]
+    Session(crate::Error),
+}
+/// A request the session never took stays `Send`; any other end of the
+/// session is `Session`.
+impl From<crate::Error> for AgentAuthError {
+    fn from(error: crate::Error) -> Self {
+        match error {
+            crate::Error::SendError => Self::Send(crate::SendError {}),
+            error => Self::Session(error),
+        }
+    }
 }
 
 impl<R: AsyncRead + AsyncWrite + Unpin + Send> Signer
@@ -276,6 +295,7 @@ pub enum Method {
     None,
     Password {
         password: String,
+        new_password: Option<String>,
     },
     PublicKey {
         key: PrivateKeyWithHashAlg,
@@ -308,8 +328,9 @@ pub enum Method {
 
 impl Drop for Method {
     fn drop(&mut self) {
-        if let Method::Password { password } = self {
+        if let Method::Password { password, new_password } = self {
             password.zeroize();
+            new_password.zeroize();
         }
     }
 }
@@ -378,6 +399,7 @@ pub(crate) struct AuthPrincipal {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum CurrentRequest {
+    Password,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     PublicKey {
         #[allow(dead_code)]
@@ -408,6 +430,7 @@ impl AuthRequest {
 
     pub(crate) fn new(method: &Method) -> Self {
         let current = match method {
+            Method::Password {..} => Some(CurrentRequest::Password),
             Method::KeyboardInteractive { submethods } => {
                 Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
