@@ -1,11 +1,47 @@
 # Boundless patches
 
-Based on upstream `v0.65.1` (`b33092aad1e51c66258a12e8b83fc473a68d9d34`).
+Based on upstream `v0.66.1` (`047b5ae8b3`).
 `main` mirrors upstream; every commit Boundless pins is on `boundless`.
 Retain upstream history and licenses; keep application behavior outside this
 fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
+
+## 0.66.1 security release (Boundless security dependency batch)
+
+Every kept patch was replayed on the v0.66.1 tag; the previous `boundless`
+tip is merged with `-s ours` so every earlier pin stays reachable. The release
+fixes, at their own check points:
+
+- GHSA-66vf: a host key or signature whose algorithm differs from the
+  negotiated one is refused (`84717fc`, `client/kex.rs`), at the initial
+  exchange and at every re-exchange, before the handler is asked.
+- GHSA-ppq4: a USERAUTH_FAILURE that answers no outstanding request ends the
+  session (`8900287`, `pending_auth_requests`).
+- GHSA-7qgr: a CHANNEL_OPEN_CONFIRMATION for a channel that is not pending
+  ends the session, and a late CHANNEL_OPEN_FAILURE is ignored (`0e033c0`);
+  queued output of a channel the peer closed is dropped (`951bfb5`).
+- ssh-key rc.13 refuses a certificate used as a CA key before decoding it,
+  and ssh-encoding bounds nesting depth.
+
+| Patch | 0.66.1 disposition | Upstream on the cancellation, timeout, close, retry or error path it touches | Regression |
+| --- | --- | --- | --- |
+| zlib StreamEnd inside a packet | Keep; unchanged upstream. | Upstream decompresses the next packet from a finished stream; the patch ends the session with the decode error. | `compression` library tests |
+| Certificate nesting by structure | **Retired**, with upstream's `check_cert_nesting` and its five calls. ssh-key no longer recurses into a certificate CA key, so no depth guard is needed; the substring count refused valid certificates whose key ID repeats `-cert-v01@`. | Upstream refuses such a blob with `CertificateFieldInvalid`; after removal ssh-key refuses a nested CA certificate with its own error, and a valid certificate decodes. | `certificate_key_id_markers_do_not_count_as_nesting`; upstream `deeply_nested_certificate_is_rejected` |
+| Re-key rechecks a changed host key | Keep. Upstream's role (`56299d6`) and algorithm (`84717fc`) checks run first, on re-key too. | A refused re-key key ends the session before new keys protect traffic, as at the first exchange. | `rekey_host_key` tests |
+| Send credit at queue admission | **Rework**: credit is granted once at confirmation. The difference accounting for a repeated confirmation is removed, because 0e033c0 ends the session on one. | Upstream debits writer credit before queue admission; a cut-short write keeps its credit here. A repeated confirmation is `Inconsistent`, as upstream. | `a_first_open_confirmation_completes_the_open_with_its_window`, `a_repeated_open_confirmation_ends_the_session`, `a_late_open_failure_leaves_the_established_channel_working`; existing credit tests |
+| Auth wait cut short is Disconnect; `session_ended` hook | Keep. Upstream's `auth_signer_failure` fixture converts its signer error from `russh::Error`, the bound this patch sets; the rest of that file is upstream's. | Upstream returns an empty-method failure on a closed reply stream; the fork returns Disconnect. | `auth_session_end`, `session_end` |
+| Malformed dynamic forward success ends the session | Keep; decodes through `Decoder` and `is_finished`. | Upstream turns a malformed success into a refusal. | `an_undecodable_forward_success_ends_the_session` |
+| Nothing after this side's CLOSE | Keep, composed with 951bfb5: a peer CLOSE goes through `receive_close`, which drops queued output, answers once and removes the channel when both CLOSEs are recorded. Upstream's `close_from_peer` is removed. | Upstream answers a peer CLOSE with CLOSE and removes the channel; the fork does the same and never sends a second CLOSE. | `nothing_follows_this_sides_close`; upstream `peer_close_with_queued_output_ends_channel` |
+| Receive window follows consumption | Keep. | Upstream replenishes on arrival. | `client_receive_window` |
+| Explicit password change; engine-owned managed channels | Keep. The password-change arm decodes through `Decoder`. | Upstream's detached close task on stream drop stays replaced by the engine-owned close. | `password_change_encodes_only_an_explicit_replacement`, `managed_channels` |
+| Graceful close, fences, external owners | **Rework**: only `channel_open_direct_tcpip_with_owner` keeps an external owner. `channel_open_session_with_owner`, `channel_open_session_managed_with_owner`, `channel_open_direct_streamlocal_with_owner` and `Channel::retain_owner` are removed; Boundless never called them. | Unchanged from 0.65: upstream queues close from a detached stream-drop task. | `channel_release`; `a_released_stream_keeps_its_owner_through_the_fence_and_native_pending_data`, now attaching its owner through `Handle::opening` |
+| Owned establishment and stop; open reply send result; `channel_reply` hook | Keep. Because `ChannelOpenHandle::accept` now returns its send result, upstream's tests and examples propagate it (`?`, or `unwrap` in `test_window_adjust`); those lines are the only change to them. | As in 0.65. | `owned_establishment`, `stopped_session`, `channel_reply` |
+| Raw open refusal and auth-method facts; prepaid packet bound | Keep, replayed onto 8900287's removal of `Reply::ChannelOpenFailure`. | Upstream loses the received refusal fields. | three `w1d3_` tests |
+| Forward completion FIFO | Keep, composed with ee04c3b: a global request that wants no reply takes no FIFO position. | Upstream answers no request that wants none, as the fork. | global forward FIFO tests |
+| Fixed-port grants; EOF admission | Keep. | As in 0.65. | fixed-port and EOF tests |
+| Bounded channel and authentication state | Keep both login checks. Upstream's `pending_auth_requests` refuses an unsolicited USERAUTH_FAILURE before the fork's `auth_failure` hook runs; the fork's bounded `send_auth_reply` still caps every queued login reply at eight, because the GSSAPI arms queue while Boundless's provider answers. An incoming channel without handles ends with `Inconsistent` instead of a panic. | Upstream's reply queue is unbounded for the GSSAPI arms; its unsolicited-failure refusal is kept as is. | `native_auth_reply_queue_refuses_without_waiting`, upstream `unsolicited_userauth_failure_is_rejected` |
+| GSSAPI output backing; fixtures and strict Clippy | Keep. Clippy is held to upstream's own CI at v0.66.1 (`cargo clippy -- -D warnings` with no features, the minimal `ring` profile and all features) plus Boundless's feature set, on the library; upstream's tests and examples are not linted, and upstream's code takes no lint edits. The lint repairs earlier rebuilds made in upstream's tests, examples and test modules (34a6027 and the 0.64 strict-Clippy commits) are returned to upstream's text. | No path changes. | the four Clippy runs |
 
 ## Disconnect observation (Boundless #944)
 
@@ -214,6 +250,9 @@ Validation on macOS arm64 / Rust 1.97.0, CARGO_INCREMENTAL unset:
 No Windows Pageant runtime validation is claimed on this host.
 
 ## Certificate nesting counts structure, not opaque key IDs (#416)
+
+Retired in the 0.66.1 rebuild together with upstream's substring guard;
+see [0.66.1 security release](#0661-security-release-boundless-security-dependency-batch).
 
 Upstream 0.65 commit `730d663` adds `keys::key::check_cert_nesting` before raw
 network key/certificate decoding. It counts every `-cert-v01@` substring in the
@@ -732,9 +771,9 @@ through `admit`, which debits a writer's chunk in the same synchronous step its
 queue permit sends it, `charge`, which debits data the session handles send
 outside the writers (`Handle::data`, server `Handle::extended_data`, client
 and server `Session::data` and `Session::extended_data`, possibly into debt),
-and `grant`, which adds what a WINDOW_ADJUST adds and what confirming an open
-changes the window by (a repeated confirmation replaces the window, so the
-credit moves by the difference, never by the whole window again). A write
+and `grant`, which adds what a WINDOW_ADJUST adds and the window an open's
+confirmation sets. Since 0.66.1 a second confirmation ends the session, so
+a channel is confirmed once. A write
 waits for credit, then for queue room, holding neither while it waits for the
 other, as tokio-util's
 `PollSender` reserves before it sends; qpid-proton likewise moves its
@@ -747,9 +786,9 @@ Run `cargo test -p russh --lib`:
 instead of 64 on the previous commit),
 `a_pending_async_write_takes_nothing_until_the_queue_takes_its_buffer` (59
 instead of 64) and `a_window_adjust_never_lets_writers_queue_past_the_window`
-(the write past the window completes) fail on the previous commit;
-`a_repeated_open_confirmation_never_lets_writers_queue_past_the_window` keeps a
-duplicate CHANNEL_OPEN_CONFIRMATION from granting the window twice.
+(the write past the window completes) fail on the previous commit.
+`a_repeated_open_confirmation_ends_the_session` checks that a duplicate
+CHANNEL_OPEN_CONFIRMATION ends the session and leaves the window as confirmed.
 
 ## The handler hears how a session ended before its shutdown result (#22)
 
@@ -951,8 +990,9 @@ channel state independently of the application OPEN waiter. The existing Boundle
 fork adds the queue-fence and managed-release policy around pending data and CLOSE.
 An application waiter/stream is not that entry: dropping it cannot release an external admitted
 block while those native owners remain. Optional external ownership now attaches
-once to the existing channel holds before an outgoing OPEN is queued, or before
-an incoming channel is accepted. The same holds live in the encrypted channel
+once to the existing channel holds before an outgoing direct-tcpip OPEN is
+queued (`channel_open_direct_tcpip_with_owner`), the only owner path Boundless
+uses since 0.66.1. The same holds live in the encrypted channel
 parameters, after their pending data, as well as in the engine reference and
 application halves. No new cap, cleanup reservation, scheduling or cancellation
 policy is introduced. Existing callers without an external owner keep their API.
