@@ -7,17 +7,24 @@ fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
-## Upstream defect fix — incoming channel request ordering
+## Upstream defect fix — incoming channel open ordering
 
-Upstream 0.66.1 checks priority before taking the next batched client
-message. If an accept and request A arrive in that gap, the channel is
-still unregistered. The client reports success without sending A, so
-Boundless can assign request B’s reply to A’s FIFO position.
+Upstream 0.66.1 checks the priority queue before taking the next batched
+application message: in the client from `inbound_channel_receiver` and from
+`receiver`, and in the server backlog loop from `receiver`. If an accept and
+the first request or `Handle::data` arrive in that gap, the channel is still
+unregistered when that message is dispatched. The session reports success
+without sending it, so Boundless's FIFO correlation in
+`src/protocols/ssh/channel.rs` can assign request B's reply to A's position.
 
-Drain priority after dequeue and before dispatch in `handle_app_msg`.
-`batched_requests_follow_incoming_confirmation` checks that the client
-writes the confirmation, A and B in order. An upstream report is pending.
-Retire this patch once upstream releases a fix.
+Drain priority after dequeue and before dispatch in the client's
+`handle_app_msg` and the server's `dispatch_app_msg`.
+`batched_requests_follow_incoming_confirmation` checks that the client writes
+the confirmation, A and B in order; the client and server
+`batched_handle_data_follows_incoming_confirmation` tests check that the
+confirmation precedes the data. The same fix for upstream is under review on
+this fork's `fix-incoming-confirm-order` branch. Retire this patch once
+upstream releases a fix.
 
 ## 0.66.1 security release (Boundless security dependency batch)
 

@@ -165,8 +165,7 @@ async fn staged_open_session_lost_before_reserved_send_returns_capacity() {
     drop(sibling);
 }
 
-#[tokio::test]
-async fn batched_requests_follow_incoming_confirmation() {
+async fn accepted_incoming_channel() -> (Session, Handle<TestHandler>, Channel<Msg>) {
     struct Offer(Option<(Channel<Msg>, ChannelOpenHandle)>);
     impl Handler for Offer {
         type Error = Error;
@@ -182,7 +181,7 @@ async fn batched_requests_follow_incoming_confirmation() {
         }
     }
 
-    let (mut session, _handle) = global_forward_fixture();
+    let (mut session, handle) = global_forward_fixture();
     let mut offer = Offer(None);
     let mut packet = vec![msg::CHANNEL_OPEN];
     "session".encode(&mut packet).unwrap();
@@ -192,9 +191,15 @@ async fn batched_requests_follow_incoming_confirmation() {
     session.process_packet(&mut offer, &packet).await.unwrap();
     let (channel, reply) = offer.0.unwrap();
 
-    // Accept between the batch's old priority check and its next dequeue.
+    // Accept after the batch checked priority but before it takes the next message.
     session.drain_priority_msgs().unwrap();
     reply.accept().await.unwrap();
+    (session, handle, channel)
+}
+
+#[tokio::test]
+async fn batched_requests_follow_incoming_confirmation() {
+    let (mut session, _handle, channel) = accepted_incoming_channel().await;
     for command in ["A", "B"] {
         channel.exec(true, command).await.unwrap();
         let request = session.inbound_channel_receiver.try_recv().unwrap();
@@ -216,4 +221,15 @@ async fn batched_requests_follow_incoming_confirmation() {
         assert_eq!(String::decode(&mut request).unwrap(), command);
     }
     assert!(wire.is_finished());
+}
+
+#[tokio::test]
+async fn batched_handle_data_follows_incoming_confirmation() {
+    let (mut session, handle, channel) = accepted_incoming_channel().await;
+    handle.data(channel.id(), "hello").await.unwrap();
+    let data = session.receiver.try_recv().unwrap();
+    session.handle_app_msg(AppQueue::Outbound, data).unwrap();
+    session.drain_priority_msgs().unwrap();
+
+    crate::tests::assert_confirmation_then_data(&session.common.encrypted.as_ref().unwrap().write);
 }
