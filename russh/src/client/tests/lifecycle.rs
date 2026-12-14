@@ -164,3 +164,56 @@ async fn staged_open_session_lost_before_reserved_send_returns_capacity() {
     assert!(slots.take().is_ok());
     drop(sibling);
 }
+
+#[tokio::test]
+async fn batched_requests_follow_incoming_confirmation() {
+    struct Offer(Option<(Channel<Msg>, ChannelOpenHandle)>);
+    impl Handler for Offer {
+        type Error = Error;
+
+        async fn server_channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Error> {
+            self.0 = Some((channel, reply));
+            Ok(())
+        }
+    }
+
+    let (mut session, _handle) = global_forward_fixture();
+    let mut offer = Offer(None);
+    let mut packet = vec![msg::CHANNEL_OPEN];
+    "session".encode(&mut packet).unwrap();
+    for field in [42u32, 64, 32] {
+        field.encode(&mut packet).unwrap();
+    }
+    session.process_packet(&mut offer, &packet).await.unwrap();
+    let (channel, reply) = offer.0.unwrap();
+
+    // Accept between the batch's old priority check and its next dequeue.
+    session.drain_priority_msgs().unwrap();
+    reply.accept().await.unwrap();
+    for command in ["A", "B"] {
+        channel.exec(true, command).await.unwrap();
+        let request = session.inbound_channel_receiver.try_recv().unwrap();
+        session.handle_app_msg(AppQueue::Inbound, request).unwrap();
+        session.drain_priority_msgs().unwrap();
+    }
+
+    let written = &session.common.encrypted.as_ref().unwrap().write;
+    let mut wire = Decoder::new(written.as_slice()).unwrap();
+    let confirmation = Vec::<u8>::decode(&mut wire).unwrap();
+    assert_eq!(confirmation.first(), Some(&msg::CHANNEL_OPEN_CONFIRMATION));
+    for command in ["A", "B"] {
+        let packet = Vec::<u8>::decode(&mut wire).unwrap();
+        let mut request = Decoder::new(packet.as_slice()).unwrap();
+        assert_eq!(u8::decode(&mut request).unwrap(), msg::CHANNEL_REQUEST);
+        assert_eq!(u32::decode(&mut request).unwrap(), 42);
+        assert_eq!(String::decode(&mut request).unwrap(), "exec");
+        assert_eq!(u8::decode(&mut request).unwrap(), 1);
+        assert_eq!(String::decode(&mut request).unwrap(), command);
+    }
+    assert!(wire.is_finished());
+}

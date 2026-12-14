@@ -2184,7 +2184,6 @@ impl Session {
                     return Err(crate::Error::InactivityTimeout.into());
                 }
                 msg = self.receiver.recv(), if can_receive_outbound => {
-                    self.drain_priority_msgs()?;
                     match msg {
                         Some(msg) => self.handle_app_msg(AppQueue::Outbound, msg)?,
                         None => {
@@ -2197,7 +2196,6 @@ impl Session {
                         if self.kex.active() || self.common.has_any_pending_data() {
                             break;
                         }
-                        self.drain_priority_msgs()?;
                         match self.receiver.try_recv() {
                             Ok(next) => self.handle_app_msg(AppQueue::Outbound, next)?,
                             Err(_) => break
@@ -2214,7 +2212,6 @@ impl Session {
                     self.drain_priority_msgs()?;
                 }
                 msg = self.inbound_channel_receiver.recv(), if can_receive_outbound => {
-                    self.drain_priority_msgs()?;
                     match msg {
                         Some(msg) => self.handle_app_msg(AppQueue::Inbound, msg)?,
                         None => (),
@@ -2224,7 +2221,6 @@ impl Session {
                         if self.kex.active() || self.common.has_any_pending_data() {
                             break;
                         }
-                        self.drain_priority_msgs()?;
                         match self.inbound_channel_receiver.try_recv() {
                             Ok(next) => self.handle_app_msg(AppQueue::Inbound, next)?,
                             Err(_) => break
@@ -2381,6 +2377,9 @@ impl Session {
     /// the window gate of whichever path took it; released channels close
     /// behind the count.
     fn handle_app_msg(&mut self, queue: AppQueue, msg: Msg) -> Result<(), crate::Error> {
+        // An accept and its first request can both arrive between a priority
+        // check and try_recv. Drain after taking the request, even in a batch.
+        self.drain_priority_msgs()?;
         match queue {
             AppQueue::Outbound => self.taken.outbound += 1,
             AppQueue::Inbound => self.taken.inbound += 1,

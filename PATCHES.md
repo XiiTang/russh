@@ -7,6 +7,18 @@ fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
+## Upstream defect fix — incoming channel request ordering
+
+Upstream 0.66.1 checks priority before taking the next batched client
+message. If an accept and request A arrive in that gap, the channel is
+still unregistered. The client reports success without sending A, so
+Boundless can assign request B’s reply to A’s FIFO position.
+
+Drain priority after dequeue and before dispatch in `handle_app_msg`.
+`batched_requests_follow_incoming_confirmation` checks that the client
+writes the confirmation, A and B in order. An upstream report is pending.
+Retire this patch once upstream releases a fix.
+
 ## 0.66.1 security release (Boundless security dependency batch)
 
 Every kept patch was replayed on the v0.66.1 tag; the previous `boundless`
