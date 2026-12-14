@@ -56,6 +56,7 @@ async fn staged_open_denial_reaches_only_the_bound_recipient() {
     "refused".encode(&mut packet).unwrap();
     "fr".encode(&mut packet).unwrap();
     session.process_packet(&mut TestHandler, &packet).await.unwrap();
+    drop(session);
     let failure = receipt.refusal.lock().unwrap().take().unwrap();
     assert_eq!(failure.reason_code, 9876);
     assert_eq!(failure.description, "refused");
@@ -75,6 +76,7 @@ async fn staged_open_peer_close_precedes_confirmation_poll() {
     assert_eq!(*receipt.grant.lock().unwrap(), Some(id));
     peer_close(&mut session, id).await;
     assert_eq!(*receipt.closes.lock().unwrap(), [Surrender::PeerClose]);
+    drop(session);
     let mut channel = confirmation.await.unwrap().unwrap();
     assert_eq!(channel.id(), id);
     assert!(matches!(channel.wait().await, Some(ChannelMsg::Close)));
@@ -139,4 +141,26 @@ async fn staged_open_session_loss_is_not_a_denial() {
     assert!(matches!(confirmation.await, Err(Error::Disconnect)));
     assert!(receipt.refusal.lock().unwrap().is_none());
     assert!(receipt.closes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn staged_open_session_lost_before_reserved_send_returns_capacity() {
+    let (session, mut handle) = global_forward_fixture();
+    let slots = crate::channels::handles::ChannelSlots::new(1);
+    handle.channel_slots = Some(slots.clone());
+    let receipt = Arc::new(Receipt::default());
+    // A sibling sender keeps the queue allocation alive past confirmation.
+    let sibling = handle.sender.clone();
+    let slot = handle.reserve_channel_open_session().await.unwrap();
+    assert!(matches!(slots.take(), Err(Error::ChannelCapacity { maximum: 1 })));
+    drop(session);
+    let confirmation = slot.send(Some(bind(&receipt)));
+    drop(handle);
+    tokio::pin!(confirmation);
+    assert!(matches!(futures::poll!(&mut confirmation), Poll::Ready(Err(Error::Disconnect))));
+    assert!(receipt.refusal.lock().unwrap().is_none());
+    assert!(receipt.grant.lock().unwrap().is_none());
+    assert!(receipt.closes.lock().unwrap().is_empty());
+    assert!(slots.take().is_ok());
+    drop(sibling);
 }

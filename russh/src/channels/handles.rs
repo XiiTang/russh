@@ -45,7 +45,7 @@ pub(crate) struct Handles {
     writer_released: AtomicBool,
     streamed: AtomicBool,
     wake: Arc<Notify>,
-    slot: std::sync::OnceLock<ChannelSlot>,
+    slot: std::sync::Mutex<Option<ChannelSlot>>,
     pub(crate) lifecycle: std::sync::OnceLock<std::sync::Weak<dyn crate::client::ChannelLifecycle>>,
     pub(crate) refusal_delivered: AtomicBool,
     retained: std::sync::OnceLock<Arc<dyn std::fmt::Debug + Send + Sync>>,
@@ -60,7 +60,7 @@ impl Handles {
             writer_released: AtomicBool::new(false),
             streamed: AtomicBool::new(false),
             wake,
-            slot: std::sync::OnceLock::new(),
+            slot: std::sync::Mutex::new(None),
             lifecycle: std::sync::OnceLock::new(),
             refusal_delivered: AtomicBool::new(false),
             retained: std::sync::OnceLock::new(),
@@ -74,8 +74,15 @@ impl Handles {
 
     pub(crate) fn retain_slot(&self, slot: Option<ChannelSlot>) {
         if let Some(slot) = slot {
-            assert!(self.slot.set(slot).is_ok(), "one slot belongs to a native channel");
+            let mut held = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(held.is_none(), "one slot belongs to a native channel");
+            *held = Some(slot);
         }
+    }
+
+    // Other senders can keep a never-dequeued OPEN alive after session loss.
+    pub(crate) fn release_unconfirmed_slot(&self) {
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     }
 
     pub(crate) fn recipient(&self) -> Option<Arc<dyn crate::client::ChannelLifecycle>> {

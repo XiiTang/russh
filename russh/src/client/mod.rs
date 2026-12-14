@@ -1173,9 +1173,20 @@ impl<H: Handler> Handle<H> {
         let maximum = self.maximum_outbound_channel_packet_size;
         async move {
             let Opening { inbox, reader, writer } = opening;
-            let mut read_half = ChannelReadHalf { receiver, inbox: Some(inbox), _hold: Some(reader) };
+            let mut read_half = ChannelReadHalf { receiver, inbox: Some(inbox.clone()), _hold: Some(reader) };
             loop {
-                match read_half.wait().await {
+                // A reserved OPEN can land after the session drained its receiver.
+                // Close the inbox independently of ChannelRef drop, draining any
+                // confirmation delivered before the session ended.
+                let message = tokio::select! {
+                    biased;
+                    message = read_half.wait() => message,
+                    () = sender.closed() => {
+                        inbox.close_sender();
+                        read_half.wait().await
+                    }
+                };
+                match message {
                     Some(ChannelMsg::Open {
                         id,
                         max_packet_size,
@@ -1200,6 +1211,7 @@ impl<H: Handler> Handle<H> {
                         return Ok(None);
                     }
                     None => {
+                        writer.0.release_unconfirmed_slot();
                         debug!("channel confirmation sender was dropped");
                         return Err(crate::Error::Disconnect);
                     }

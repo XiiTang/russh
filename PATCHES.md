@@ -1121,8 +1121,13 @@ Peer CLOSE, managed cancellation and ordered release commit under the
 recipient's guard before notification. Engine takeover leaves later peer
 evidence distinct. Existing wire ordering, cancellation and timeout behavior,
 tunnel ownership, unbound refusal, handler delivery and session errors remain
-in place. Session loss never substitutes a denial. No retries are added.
+in place. No retries are added.
+
+A reserved send can outlive the receiver's final drain. Confirmation watches
+session queue closure as well as the inbox. An already delivered grant or
+denial stands. Otherwise confirmation reports Disconnect and releases the
+unconfirmed slot even if another sender still holds the queue.
 
 The `staged_open` tests in `russh/src/client/mod.rs` and `tests/lifecycle.rs`
-cover queue withdrawal, late grants, refusal, session loss, paired Open and
+cover queue withdrawal, late grants, refusal, loss before and after send, paired Open and
 Close, managed takeover and incoming release behind a queue fence.
