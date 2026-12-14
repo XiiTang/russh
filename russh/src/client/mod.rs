@@ -39,7 +39,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryInto;
 use std::num::Wrapping;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::Future;
@@ -162,6 +162,72 @@ impl Taken {
 enum AppQueue {
     Outbound,
     Inbound,
+}
+
+/// Native acceptance of a channel close. Only PeerClose reports peer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surrender {
+    /// The session accepted a peer CLOSE and any required reciprocal.
+    PeerClose,
+    /// The engine cancelled a managed channel.
+    ManagedCancel,
+    /// The engine accepted ordered close after its application queue fence.
+    Release,
+}
+
+/// Short exclusion shared with local CLOSE admission. Drop without commit
+/// indicates a native error. Release exclusion before waking other tasks.
+pub trait SurrenderGuard {
+    /// Deposit the disposition while still holding exclusion.
+    fn commit(self: Box<Self>, disposition: Surrender);
+}
+
+/// One client channel's recipient. The caller keeps it alive. Methods run
+/// synchronously on the session task and must not block or reenter it.
+pub trait ChannelLifecycle: Send + Sync {
+    /// Consume the raw denial instead of queueing it for the opening reader.
+    fn refused(self: Arc<Self>, failure: crate::RemoteChannelOpenFailureInfo);
+    /// The peer granted this opening. Credit and Open delivery follow.
+    fn granted(&self, id: ChannelId);
+    /// Enter the native transition without holding inbox or credit locks.
+    fn begin_surrender(&self) -> Box<dyn SurrenderGuard + '_>;
+}
+
+impl Channel<Msg> {
+    /// Bind the surrender side of an incoming channel before accepting it.
+    /// Returns false if the channel has no native holds or is already bound.
+    pub fn bind_surrender(&self, recipient: Weak<dyn ChannelLifecycle>) -> bool {
+        self.write_half.hold.as_ref().is_some_and(|hold| hold.0.lifecycle.set(recipient).is_ok())
+    }
+}
+
+/// One prepared channel OPEN with reserved queue capacity. Dropping this
+/// slot releases both queue and channel capacity without submitting a message.
+#[must_use]
+pub struct OpenSlot<'a, F> {
+    permit: tokio::sync::mpsc::Permit<'a, Msg>,
+    message: Msg,
+    confirmation: F,
+}
+
+impl<F: Future> OpenSlot<'_, F> {
+    /// Bind before enqueue and return the owned confirmation. Ok(None)
+    /// means the recipient took the raw refusal. An unbound denial keeps
+    /// the usual ChannelOpenFailure error.
+    pub fn send(self, recipient: Option<Weak<dyn ChannelLifecycle>>) -> F {
+        if let Some(recipient) = recipient {
+            let channel_ref = match &self.message {
+                Msg::ChannelOpenSession { channel_ref }
+                | Msg::ChannelOpenDirectTcpIp { channel_ref, .. }
+                | Msg::ChannelOpenDirectStreamLocal { channel_ref, .. } => channel_ref,
+                _ => unreachable!(),
+            };
+            assert!(channel_ref.handles.as_ref().is_some_and(|h| h.lifecycle.set(recipient).is_ok()),
+                "a prepared OPEN has fresh native handles");
+        }
+        self.permit.send(self.message);
+        self.confirmation
+    }
 }
 
 struct Opening {
@@ -1081,7 +1147,6 @@ impl<H: Handler> Handle<H> {
         }
     }
 
-    /// Wait for confirmation that a channel is open
     /// A channel's receive queue and its handles' holds, attached to its
     /// engine reference before the OPEN is sent. Dropping the open before its
     /// confirmation lets both holds go, and the engine closes the channel.
@@ -1098,42 +1163,49 @@ impl<H: Handler> Handle<H> {
         Ok((channel_ref, Opening { inbox, reader, writer }, receiver))
     }
 
-    async fn wait_channel_confirmation(
+    fn wait_channel_confirmation(
         &self,
         receiver: Receiver<ChannelMsg>,
         opening: Opening,
         window_size_ref: SendCredit,
-    ) -> Result<Channel<Msg>, crate::Error> {
-        let Opening { inbox, reader, writer } = opening;
-        let mut read_half = ChannelReadHalf { receiver, inbox: Some(inbox), _hold: Some(reader) };
-        loop {
-            match read_half.wait().await {
-                Some(ChannelMsg::Open {
-                    id,
-                    max_packet_size,
-                    // The engine granted the initial window on confirming.
-                    window_size: _,
-                }) => {
-                    return Ok(Channel {
-                        write_half: ChannelWriteHalf {
-                            id,
-                            sender: self.sender.clone(),
-                            max_packet_size: max_packet_size.min(self.maximum_outbound_channel_packet_size),
-                            window_size: window_size_ref,
-                            hold: Some(writer),
-                        },
-                        read_half,
-                    });
-                }
-                Some(ChannelMsg::OpenFailure(reason)) => {
-                    return Err(crate::Error::ChannelOpenFailure(reason));
-                }
-                None => {
-                    debug!("channel confirmation sender was dropped");
-                    return Err(crate::Error::Disconnect);
-                }
-                msg => {
-                    debug!("msg = {msg:?}");
+    ) -> impl Future<Output = Result<Option<Channel<Msg>>, Error>> + Send + 'static {
+        let sender = self.sender.clone();
+        let maximum = self.maximum_outbound_channel_packet_size;
+        async move {
+            let Opening { inbox, reader, writer } = opening;
+            let mut read_half = ChannelReadHalf { receiver, inbox: Some(inbox), _hold: Some(reader) };
+            loop {
+                match read_half.wait().await {
+                    Some(ChannelMsg::Open {
+                        id,
+                        max_packet_size,
+                        // The engine granted the initial window on confirming.
+                        window_size: _,
+                    }) => {
+                        return Ok(Some(Channel {
+                            write_half: ChannelWriteHalf {
+                                id,
+                                sender,
+                                max_packet_size: max_packet_size.min(maximum),
+                                window_size: window_size_ref,
+                                hold: Some(writer),
+                            },
+                            read_half,
+                        }));
+                    }
+                    Some(ChannelMsg::OpenFailure(reason)) => {
+                        return Err(crate::Error::ChannelOpenFailure(reason));
+                    }
+                    None if writer.0.refusal_delivered.load(std::sync::atomic::Ordering::Acquire) => {
+                        return Ok(None);
+                    }
+                    None => {
+                        debug!("channel confirmation sender was dropped");
+                        return Err(crate::Error::Disconnect);
+                    }
+                    msg => {
+                        debug!("msg = {msg:?}");
+                    }
                 }
             }
         }
@@ -1199,33 +1271,49 @@ impl<H: Handler> Handle<H> {
         Ok(None)
     }
 
-    /// Request a session channel (the most basic type of
-    /// channel). This function returns `Some(..)` immediately if the
-    /// connection is authenticated, but the channel only becomes
-    /// usable when it's confirmed by the server, as indicated by the
-    /// `confirmed` field of the corresponding `Channel`.
-    /// Open a cancellation-owned session channel. An abandoned OPEN is closed
-    /// on confirmation; cancellation never waits behind window-blocked data.
-    pub async fn channel_open_session_managed(&self) -> Result<crate::channels::ManagedChannel<Msg>, crate::Error> {
+    async fn reserve_open<F: Future>(
+        &self,
+        message: Msg,
+        confirmation: F,
+    ) -> Result<OpenSlot<'_, F>, Error> {
+        let permit = self.sender.reserve().await.map_err(|_| Error::SendError)?;
+        Ok(OpenSlot { permit, message, confirmation })
+    }
+
+    /// Reserve a managed session OPEN without submitting it.
+    pub async fn reserve_channel_open_session_managed(
+        &self,
+    ) -> Result<OpenSlot<'_, impl Future<Output = Result<Option<crate::ManagedChannel<Msg>>, Error>> + Send + 'static>, Error> {
         let guard = crate::channels::managed::CloseGuard::new(self.managed_close.clone());
         let (mut channel_ref, opening, receiver) = self.opening(None)?;
         channel_ref.managed_close = Some(guard.flag.clone());
-        let window_size_ref = channel_ref.window_size().clone();
-        self.sender.send(Msg::ChannelOpenSession { channel_ref }).await.map_err(|_|crate::Error::SendError)?;
-        let channel = self.wait_channel_confirmation(receiver, opening, window_size_ref).await?;
-        Ok(crate::channels::ManagedChannel { channel, guard })
+        let window = channel_ref.window_size().clone();
+        let confirmation = self.wait_channel_confirmation(receiver, opening, window);
+        self.reserve_open(Msg::ChannelOpenSession { channel_ref }, async move {
+            Ok(confirmation.await?.map(|channel| crate::ManagedChannel { channel, guard }))
+        }).await
     }
 
-    pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, opening, receiver) = self.opening(None)?;
-        let window_size_ref = channel_ref.window_size().clone();
+    /// Open a cancellation-owned session channel. An abandoned OPEN is closed
+    /// on confirmation; cancellation never waits behind window-blocked data.
+    pub async fn channel_open_session_managed(&self) -> Result<crate::ManagedChannel<Msg>, Error> {
+        self.reserve_channel_open_session_managed().await?.send(None).await?.ok_or(Error::Inconsistent)
+    }
 
-        self.sender
-            .send(Msg::ChannelOpenSession { channel_ref })
-            .await
-            .map_err(|_| crate::Error::SendError)?;
-        self.wait_channel_confirmation(receiver, opening, window_size_ref)
-            .await
+    /// Reserve a session OPEN without submitting it.
+    pub async fn reserve_channel_open_session(
+        &self,
+    ) -> Result<OpenSlot<'_, impl Future<Output = Result<Option<Channel<Msg>>, Error>> + Send + 'static>, Error> {
+        let (channel_ref, opening, receiver) = self.opening(None)?;
+        let window = channel_ref.window_size().clone();
+        self.reserve_open(
+            Msg::ChannelOpenSession { channel_ref },
+            self.wait_channel_confirmation(receiver, opening, window),
+        ).await
+    }
+
+    pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
+        self.reserve_channel_open_session().await?.send(None).await?.ok_or(Error::Inconsistent)
     }
 
     /// Request an X11 channel, on which the X11 protocol may be tunneled.
@@ -1246,7 +1334,7 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
         self.wait_channel_confirmation(receiver, opening, window_size_ref)
-            .await
+            .await?.ok_or(Error::Inconsistent)
     }
 
     /// Open a TCP/IP forwarding channel. This is usually done when a
@@ -1276,39 +1364,61 @@ impl<H: Handler> Handle<H> {
         originator_port: u32,
         owner: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, opening, receiver) = self.opening(owner)?;
-        let window_size_ref = channel_ref.window_size().clone();
+        self.reserve_tcpip(host_to_connect, port_to_connect, originator_address, originator_port, owner)
+            .await?.send(None).await?.ok_or(Error::Inconsistent)
+    }
 
-        self.sender
-            .send(Msg::ChannelOpenDirectTcpIp {
+    /// Reserve a direct TCP/IP OPEN without submitting it.
+    pub async fn reserve_channel_open_direct_tcpip<A: Into<String>, B: Into<String>>(
+        &self,
+        host_to_connect: A,
+        port_to_connect: u32,
+        originator_address: B,
+        originator_port: u32,
+    ) -> Result<OpenSlot<'_, impl Future<Output = Result<Option<Channel<Msg>>, Error>> + Send + 'static>, Error> {
+        self.reserve_tcpip(host_to_connect, port_to_connect, originator_address, originator_port, None).await
+    }
+
+    async fn reserve_tcpip<A: Into<String>, B: Into<String>>(
+        &self,
+        host_to_connect: A,
+        port_to_connect: u32,
+        originator_address: B,
+        originator_port: u32,
+        owner: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
+    ) -> Result<OpenSlot<'_, impl Future<Output = Result<Option<Channel<Msg>>, Error>> + Send + 'static>, Error> {
+        let (channel_ref, opening, receiver) = self.opening(owner)?;
+        let window = channel_ref.window_size().clone();
+        self.reserve_open(
+            Msg::ChannelOpenDirectTcpIp {
                 host_to_connect: host_to_connect.into(),
                 port_to_connect,
                 originator_address: originator_address.into(),
                 originator_port,
                 channel_ref,
-            })
-            .await
-            .map_err(|_| crate::Error::SendError)?;
-        self.wait_channel_confirmation(receiver, opening, window_size_ref)
-            .await
+            },
+            self.wait_channel_confirmation(receiver, opening, window),
+        ).await
+    }
+
+    /// Reserve a direct streamlocal OPEN without submitting it.
+    pub async fn reserve_channel_open_direct_streamlocal<S: Into<String>>(
+        &self,
+        socket_path: S,
+    ) -> Result<OpenSlot<'_, impl Future<Output = Result<Option<Channel<Msg>>, Error>> + Send + 'static>, Error> {
+        let (channel_ref, opening, receiver) = self.opening(None)?;
+        let window = channel_ref.window_size().clone();
+        self.reserve_open(
+            Msg::ChannelOpenDirectStreamLocal { socket_path: socket_path.into(), channel_ref },
+            self.wait_channel_confirmation(receiver, opening, window),
+        ).await
     }
 
     pub async fn channel_open_direct_streamlocal<S: Into<String>>(
         &self,
         socket_path: S,
-    ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, opening, receiver) = self.opening(None)?;
-        let window_size_ref = channel_ref.window_size().clone();
-
-        self.sender
-            .send(Msg::ChannelOpenDirectStreamLocal {
-                socket_path: socket_path.into(),
-                channel_ref,
-            })
-            .await
-            .map_err(|_| crate::Error::SendError)?;
-        self.wait_channel_confirmation(receiver, opening, window_size_ref)
-            .await
+    ) -> Result<Channel<Msg>, Error> {
+        self.reserve_channel_open_direct_streamlocal(socket_path).await?.send(None).await?.ok_or(Error::Inconsistent)
     }
 
     /// Requests the server to open a TCP/IP forward channel
@@ -2230,7 +2340,7 @@ impl Session {
         }
         for id in cancelled {
             if let Some(enc) = self.common.encrypted.as_mut() {
-                enc.cancel(id)?;
+                enc.surrender(id, Surrender::ManagedCancel)?;
             }
             self.channels.remove(&id);
         }
@@ -2246,7 +2356,7 @@ impl Session {
                 continue;
             }
             if let Some(enc) = self.common.encrypted.as_mut() {
-                enc.close(id)?;
+                enc.surrender(id, Surrender::Release)?;
             }
             self.channels.remove(&id);
         }
@@ -2828,6 +2938,7 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
+    mod lifecycle;
     use std::collections::{HashMap, VecDeque};
     #[cfg(feature = "flate2")]
     use std::io::Write;
@@ -2937,6 +3048,48 @@ mod tests {
             assert!(matches!(replies.try_recv(), Ok(Reply::AuthGssapiError { .. })));
         }
         assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn staged_open_returns_capacity_before_send() {
+        let (mut session, mut handle) = global_forward_fixture();
+        handle.channel_slots = Some(crate::channels::handles::ChannelSlots::new(1));
+        let capacity = handle.sender.capacity();
+        let held = handle.sender.reserve_many(capacity).await.unwrap();
+        let mut ordinary = Box::pin(handle.reserve_channel_open_session());
+        assert!(futures::poll!(&mut ordinary).is_pending());
+        assert!(matches!(handle.opening(None), Err(Error::ChannelCapacity { .. })));
+        drop(ordinary);
+        let mut managed = Box::pin(handle.reserve_channel_open_session_managed());
+        assert!(futures::poll!(&mut managed).is_pending());
+        assert!(matches!(handle.opening(None), Err(Error::ChannelCapacity { .. })));
+        drop(managed);
+        drop(held);
+        let slot = handle.reserve_channel_open_direct_streamlocal("path").await.unwrap();
+        assert_eq!(handle.sender.capacity(), capacity - 1);
+        drop(slot);
+        assert_eq!(handle.sender.capacity(), capacity);
+        assert!(session.receiver.try_recv().is_err());
+        assert!(handle.opening(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_open_receives_original_confirmation_after_enqueue() {
+        let (mut session, handle) = global_forward_fixture();
+        let slot = handle.reserve_channel_open_direct_tcpip("host", 22, "origin", 42).await.unwrap();
+        assert!(session.receiver.try_recv().is_err());
+        let confirmation = slot.send(None);
+        let msg = session.receiver.try_recv().unwrap();
+        assert!(matches!(&msg, Msg::ChannelOpenDirectTcpIp {
+            host_to_connect, port_to_connect: 22, originator_address, originator_port: 42, ..
+        } if host_to_connect == "host" && originator_address == "origin"));
+        session.handle_msg(msg).unwrap();
+        let id = *session.channels.keys().next().unwrap();
+        session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
+        assert_eq!(confirmation.await.unwrap().unwrap().id(), id);
+        assert!(session.receiver.try_recv().is_err());
+        drop(session);
+        assert!(matches!(handle.reserve_channel_open_session().await, Err(Error::SendError)));
     }
 
     #[tokio::test]
@@ -3693,7 +3846,7 @@ mod tests {
         0u32.encode(&mut packet).unwrap();
         32u32.encode(&mut packet).unwrap();
         session.process_packet(&mut TestHandler, &packet).await.unwrap();
-        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap().unwrap();
         session.handle_msg(Msg::Channel(id, ChannelMsg::Data {
             data: bytes::Bytes::from_static(b"queued native work"),
         })).unwrap();
@@ -3868,7 +4021,7 @@ mod tests {
         let (mut session, handle) = global_forward_fixture();
         let (id, receiver, opening, window) = pending_open(&mut session, &handle);
         session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
-        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap().unwrap();
         assert_eq!(channel.id(), id);
         assert!(session.common.is_established_channel(id));
         assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&id].recipient_window_size, 64);
@@ -3888,7 +4041,7 @@ mod tests {
         let (mut session, handle) = global_forward_fixture();
         let (id, receiver, opening, window) = pending_open(&mut session, &handle);
         session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
-        let _channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        let _channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap().unwrap();
         assert!(matches!(
             session.process_packet(&mut TestHandler, &open_confirmation(id, 1 << 20)).await,
             Err(crate::Error::Inconsistent)
@@ -3901,7 +4054,7 @@ mod tests {
         let (mut session, handle) = global_forward_fixture();
         let (id, receiver, opening, window) = pending_open(&mut session, &handle);
         session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
-        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap();
+        let channel = handle.wait_channel_confirmation(receiver, opening, window).await.unwrap().unwrap();
         let mut failure = vec![msg::CHANNEL_OPEN_FAILURE];
         id.encode(&mut failure).unwrap();
         2u32.encode(&mut failure).unwrap();

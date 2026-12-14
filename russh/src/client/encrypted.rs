@@ -20,7 +20,7 @@ use log::{debug, error, info, trace, warn};
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, PublicKey, Signature};
 
-use super::IncomingSshPacket;
+use super::{IncomingSshPacket, Surrender};
 use crate::auth::AuthRequest;
 use crate::cert::PublicKeyOrCertificate;
 use crate::client::{ChannelOpenHandle, Handler, Msg, Prompt, Reply, Session};
@@ -518,6 +518,9 @@ impl Session {
                 if let Some(ref mut enc) = self.common.encrypted {
                     if let Some(parameters) = enc.channels.get_mut(&local_id) {
                         parameters.confirm(&msg);
+                        if let Some(recipient) = parameters._handles.as_ref().and_then(|h| h.recipient()) {
+                            recipient.granted(local_id);
+                        }
                     } else {
                         // We've not requested this channel, close connection.
                         return Err(crate::Error::Inconsistent.into());
@@ -563,7 +566,7 @@ impl Session {
                 if let Some(ref mut enc) = self.common.encrypted {
                     // The CHANNEL_CLOSE message must be sent to the server at this point or the session
                     // will not be released.
-                    enc.receive_close(channel_num)?;
+                    enc.surrender(channel_num, Surrender::PeerClose)?;
                 }
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit
@@ -608,13 +611,20 @@ impl Session {
                 }
 
                 if let Some(sender) = self.channels.remove(&channel_num) {
-                    let _ = sender
-                        .send(ChannelMsg::OpenFailure(crate::RemoteChannelOpenFailureInfo {
-                            reason_code: raw_reason,
-                            description: descr.clone(),
-                            language: language.clone(),
-                        }))
-                        .await;
+                    let failure = crate::RemoteChannelOpenFailureInfo {
+                        reason_code: raw_reason,
+                        description: descr.clone(),
+                        language: language.clone(),
+                    };
+                    if let Some(handles) = &sender.handles
+                        && let Some(recipient) = handles.recipient()
+                    {
+                        recipient.refused(failure);
+                        // ChannelRef drop closes the inbox after the receipt.
+                        handles.refusal_delivered.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        let _ = sender.send(ChannelMsg::OpenFailure(failure)).await;
+                    }
                 }
 
                 client
@@ -1186,6 +1196,28 @@ impl Session {
 }
 
 impl Encrypted {
+    pub(super) fn surrender(&mut self, id: ChannelId, disposition: Surrender) -> Result<(), Error> {
+        let channel = self.channels.get_mut(&id).ok_or(Error::Inconsistent)?;
+        // The encrypted mapping outlives ChannelRef after a local takeover.
+        // Keep funding and discarded payloads alive until exclusion ends.
+        let handles = channel._handles.clone();
+        let recipient = handles.as_ref().and_then(|h| h.recipient());
+        let _discarded;
+        let guard = recipient.as_ref().map(|r| r.begin_surrender());
+        if guard.is_some() && disposition != Surrender::Release {
+            _discarded = std::mem::take(&mut channel.pending_data);
+        }
+        match disposition {
+            Surrender::PeerClose => self.receive_close(id)?,
+            Surrender::ManagedCancel => self.cancel(id)?,
+            Surrender::Release => self.close(id)?,
+        }
+        if let Some(guard) = guard {
+            guard.commit(disposition);
+        }
+        Ok(())
+    }
+
     fn write_auth_request(
         &mut self,
         user: &str,

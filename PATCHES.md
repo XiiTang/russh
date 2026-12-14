@@ -1105,3 +1105,24 @@ The first outstanding keepalive keeps its FIFO position until a real reply. A no
 - Client GSSAPI output uses Bytes from its provider through the native enqueue
   and encode, so a secret backing owner stays live until the encoder takes
   its bytes. The packet format and the inbound provider data stay unchanged.
+
+## Staged client OPEN and native surrender
+
+Boundless `src/protocols/ssh/open.rs`, `sftp.rs`, `channel.rs` and `forward.rs`
+need to withdraw an unsent OPEN and observe denial or native close while the
+opening reader is parked. Upstream awaits admission and confirmation together.
+Reserve the same queue for session, managed session, direct TCP and streamlocal.
+Dropping the slot returns capacity. Sending binds an optional weak recipient
+and returns the owned confirmation. The recipient takes raw denial before
+inbox closure (confirmation yields None) or observes the grant before credit.
+Incoming acceptance uses the same handles for surrender only.
+
+Peer CLOSE, managed cancellation and ordered release commit under the
+recipient's guard before notification. Engine takeover leaves later peer
+evidence distinct. Existing wire ordering, cancellation and timeout behavior,
+tunnel ownership, unbound refusal, handler delivery and session errors remain
+in place. Session loss never substitutes a denial. No retries are added.
+
+The `staged_open` tests in `russh/src/client/mod.rs` and `tests/lifecycle.rs`
+cover queue withdrawal, late grants, refusal, session loss, paired Open and
+Close, managed takeover and incoming release behind a queue fence.

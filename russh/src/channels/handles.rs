@@ -46,6 +46,8 @@ pub(crate) struct Handles {
     streamed: AtomicBool,
     wake: Arc<Notify>,
     slot: std::sync::OnceLock<ChannelSlot>,
+    pub(crate) lifecycle: std::sync::OnceLock<std::sync::Weak<dyn crate::client::ChannelLifecycle>>,
+    pub(crate) refusal_delivered: AtomicBool,
     retained: std::sync::OnceLock<Arc<dyn std::fmt::Debug + Send + Sync>>,
 }
 
@@ -59,6 +61,8 @@ impl Handles {
             streamed: AtomicBool::new(false),
             wake,
             slot: std::sync::OnceLock::new(),
+            lifecycle: std::sync::OnceLock::new(),
+            refusal_delivered: AtomicBool::new(false),
             retained: std::sync::OnceLock::new(),
         });
         (
@@ -72,6 +76,10 @@ impl Handles {
         if let Some(slot) = slot {
             assert!(self.slot.set(slot).is_ok(), "one slot belongs to a native channel");
         }
+    }
+
+    pub(crate) fn recipient(&self) -> Option<Arc<dyn crate::client::ChannelLifecycle>> {
+        self.lifecycle.get()?.upgrade()
     }
 
     /// Attach an external owner once; every native and application hold shares it.
@@ -110,7 +118,7 @@ impl Drop for ReaderHold {
 
 /// Shared by a channel's write half and every writer made from it.
 #[derive(Debug)]
-pub(crate) struct WriterHold(Arc<Handles>);
+pub(crate) struct WriterHold(pub(crate) Arc<Handles>);
 
 impl WriterHold {
     pub(crate) fn mark_streamed(&self) {
