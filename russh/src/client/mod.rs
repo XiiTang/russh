@@ -1521,8 +1521,9 @@ impl Session {
                     return Err(crate::Error::InactivityTimeout.into());
                 }
                 msg = self.receiver.recv(), if can_receive_outbound => {
+                    self.drain_priority_msgs()?;
                     match msg {
-                        Some(msg) => self.handle_app_msg(msg)?,
+                        Some(msg) => self.handle_msg(msg)?,
                         None => {
                             self.common.disconnected = true;
                             break
@@ -1530,12 +1531,10 @@ impl Session {
                     };
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
-                        match self.receiver.try_recv() {
-                            Ok(next) => self.handle_app_msg(next)?,
-                            Err(_) => break
-                        }
-                    }
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && self.handle_next_app_msg(false)?
+                    {}
                 }
                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
@@ -1547,18 +1546,17 @@ impl Session {
                     self.drain_priority_msgs()?;
                 }
                 msg = self.inbound_channel_receiver.recv(), if can_receive_outbound => {
+                    self.drain_priority_msgs()?;
                     match msg {
-                        Some(msg) => self.handle_app_msg(msg)?,
+                        Some(msg) => self.handle_msg(msg)?,
                         None => (),
                     }
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
-                        match self.inbound_channel_receiver.try_recv() {
-                            Ok(next) => self.handle_app_msg(next)?,
-                            Err(_) => break
-                        }
-                    }
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && self.handle_next_app_msg(true)?
+                    {}
                 }
             };
 
@@ -1643,12 +1641,22 @@ impl Session {
         Ok(())
     }
 
-    /// Handle a message taken from `receiver` or `inbound_channel_receiver`.
-    /// A channel open reply can be queued after the last priority check but
-    /// before this message was taken, so drain the priority queue first.
-    fn handle_app_msg(&mut self, msg: Msg) -> Result<(), crate::Error> {
+    /// Handles the next message queued on `receiver`, or on
+    /// `inbound_channel_receiver` if `inbound`. Returns `false` if it is empty.
+    fn handle_next_app_msg(&mut self, inbound: bool) -> Result<bool, crate::Error> {
+        let next = if inbound {
+            self.inbound_channel_receiver.try_recv()
+        } else {
+            self.receiver.try_recv()
+        };
+        let Ok(msg) = next else {
+            return Ok(false);
+        };
+        // A channel may have been accepted after the last priority check; its
+        // open reply must go first or `msg` finds no channel and is dropped.
         self.drain_priority_msgs()?;
-        self.handle_msg(msg)
+        self.handle_msg(msg)?;
+        Ok(true)
     }
 
     fn handle_msg(&mut self, msg: Msg) -> Result<(), crate::Error> {
@@ -2273,9 +2281,7 @@ mod tests {
         let (mut session, _handle, channel) = accepted_incoming_channel().await;
         for command in ["A", "B"] {
             channel.exec(true, command).await.unwrap();
-            let request = session.inbound_channel_receiver.try_recv().unwrap();
-            session.handle_app_msg(request).unwrap();
-            session.drain_priority_msgs().unwrap();
+            assert!(session.handle_next_app_msg(true).unwrap());
         }
 
         let written = &session.common.encrypted.as_ref().unwrap().write;
@@ -2298,11 +2304,12 @@ mod tests {
     async fn batched_handle_data_follows_incoming_confirmation() {
         let (mut session, handle, channel) = accepted_incoming_channel().await;
         handle.data(channel.id(), "hello").await.unwrap();
-        let data = session.receiver.try_recv().unwrap();
-        session.handle_app_msg(data).unwrap();
-        session.drain_priority_msgs().unwrap();
+        assert!(session.handle_next_app_msg(false).unwrap());
 
-        crate::tests::assert_confirmation_then_data(&session.common.encrypted.as_ref().unwrap().write);
+        crate::tests::assert_confirmation_then_data(
+            &session.common.encrypted.as_ref().unwrap().write,
+            &["hello"],
+        );
     }
 
     const HOSTKEYS_SESSION_ID: &[u8] = b"hostkeys-session-id";

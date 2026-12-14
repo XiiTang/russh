@@ -4,17 +4,19 @@ use futures::Future;
 
 use super::*;
 
-pub(crate) fn assert_confirmation_then_data(written: &[u8]) {
+pub(crate) fn assert_confirmation_then_data(written: &[u8], data: &[&str]) {
     use ssh_encoding::{Decode, Decoder};
 
     let mut wire = Decoder::new(written).unwrap();
     let confirmation = Vec::<u8>::decode(&mut wire).unwrap();
     assert_eq!(confirmation.first(), Some(&msg::CHANNEL_OPEN_CONFIRMATION));
-    let packet = Vec::<u8>::decode(&mut wire).unwrap();
-    let mut data = Decoder::new(packet.as_slice()).unwrap();
-    assert_eq!(u8::decode(&mut data).unwrap(), msg::CHANNEL_DATA);
-    assert_eq!(u32::decode(&mut data).unwrap(), 42);
-    assert_eq!(String::decode(&mut data).unwrap(), "hello");
+    for expected in data {
+        let packet = Vec::<u8>::decode(&mut wire).unwrap();
+        let mut packet = Decoder::new(packet.as_slice()).unwrap();
+        assert_eq!(u8::decode(&mut packet).unwrap(), msg::CHANNEL_DATA);
+        assert_eq!(u32::decode(&mut packet).unwrap(), 42);
+        assert_eq!(String::decode(&mut packet).unwrap(), *expected);
+    }
     assert!(wire.is_finished());
 }
 
