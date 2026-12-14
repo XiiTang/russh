@@ -492,6 +492,20 @@ impl Session {
         }
     }
 
+    /// Dispatch a message taken from `receiver`. Channel open replies must be
+    /// dispatched before any channel traffic queued after them: `msg` may be
+    /// data for a channel whose confirmation is still sitting in the priority
+    /// queue, and dispatching that data first would silently drop it (the
+    /// channel is only registered when its open reply is processed). The reply
+    /// can be queued after the last priority check but before `msg` was taken,
+    /// so drain the priority queue here.
+    fn dispatch_app_msg(&mut self, msg: Msg) -> Result<(), Error> {
+        while let Ok(reply) = self.priority_receiver.try_recv() {
+            self.dispatch_msg(reply)?;
+        }
+        self.dispatch_msg(msg)
+    }
+
     /// Dispatch a single message received on the session's internal channel
     /// (sent via [`Handle`]). Shared by the `select!` receiver arm and the
     /// pre-`select!` backlog drain so the two can't drift apart.
@@ -683,14 +697,13 @@ impl Session {
                 while drained < MAX_MESSAGES_PER_BATCH {
                     // Only Empty/Disconnected end the drain; both mean "nothing
                     // more to hand off right now", so treat them the same.
-                    let msg = match self.priority_receiver.try_recv() {
-                        Ok(msg) => msg,
+                    match self.priority_receiver.try_recv() {
+                        Ok(msg) => self.dispatch_msg(msg)?,
                         Err(_) => match self.receiver.try_recv() {
-                            Ok(msg) => msg,
+                            Ok(msg) => self.dispatch_app_msg(msg)?,
                             Err(_) => break,
                         },
-                    };
-                    self.dispatch_msg(msg)?;
+                    }
                     drained += 1;
                     if self.common.has_any_pending_data() {
                         break;
@@ -789,17 +802,8 @@ impl Session {
                     }
                 }
                 msg = self.receiver.recv(), if !self.kex.active() && !self.common.has_any_pending_data() => {
-                    // Channel open replies must be dispatched before any
-                    // channel traffic queued after them: `msg` may be data for
-                    // a channel whose confirmation is still sitting in the
-                    // priority queue, and dispatching that data first would
-                    // silently drop it (the channel is only registered when
-                    // its open reply is processed).
-                    while let Ok(reply) = self.priority_receiver.try_recv() {
-                        self.dispatch_msg(reply)?;
-                    }
                     match msg {
-                        Some(msg) => self.dispatch_msg(msg)?,
+                        Some(msg) => self.dispatch_app_msg(msg)?,
                         None => {
                             debug!("self.receiver: received None");
                         }
@@ -1674,6 +1678,42 @@ mod tests {
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }
+    }
+
+    #[tokio::test]
+    async fn batched_handle_data_follows_incoming_confirmation() {
+        struct Offer(Option<(Channel<Msg>, ChannelOpenHandle)>);
+        impl crate::server::Handler for Offer {
+            type Error = Error;
+
+            async fn channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _: &mut Session,
+            ) -> Result<(), Error> {
+                self.0 = Some((channel, reply));
+                Ok(())
+            }
+        }
+
+        let mut session = authenticated_session();
+        let mut offer = Offer(None);
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        "session".encode(&mut packet).unwrap();
+        for field in [42u32, 64, 32] {
+            field.encode(&mut packet).unwrap();
+        }
+        session.process_packet(&mut offer, &packet).await.unwrap();
+        let (channel, reply) = offer.0.unwrap();
+
+        assert!(session.priority_receiver.try_recv().is_err());
+        reply.accept().await;
+        session.handle().data(channel.id(), "hello").await.unwrap();
+        let data = session.receiver.try_recv().unwrap();
+        session.dispatch_app_msg(data).unwrap();
+
+        crate::tests::assert_confirmation_then_data(&session.common.encrypted.as_ref().unwrap().write);
     }
 
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {
