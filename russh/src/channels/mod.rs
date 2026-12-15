@@ -624,6 +624,14 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
         self.write_half.id()
     }
 
+    /// Observe the return of this channel's capacity after the held count
+    /// decreases. The receiver owns no channel reference. Returns None for
+    /// an unlimited channel or when an observer has already been installed.
+    /// Capacity return is not an acknowledgement from the peer.
+    pub fn slot_return(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.read_half._hold.as_ref()?.slot_return()
+    }
+
     /// Split this [`Channel`] into a [`ChannelReadHalf`] and a [`ChannelWriteHalf`], which can be
     /// used to read and write concurrently.
     pub fn split(self) -> (ChannelReadHalf, ChannelWriteHalf<S>) {
@@ -834,6 +842,37 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    #[tokio::test]
+    async fn slot_return_waits_for_the_last_hold_and_allows_immediate_admission() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for peer_first in [true, false] {
+            let slots = handles::ChannelSlots::new(1);
+            let (sender, _rx) = mpsc::channel::<(ChannelId, ChannelMsg)>(1);
+            let (channel, engine) =
+                Channel::new(ChannelId(7), sender, 128, 128, 1, Arc::new(Notify::new()));
+            assert!(channel.slot_return().is_none());
+            engine.handles.as_ref().unwrap().retain_slot(Some(slots.take().unwrap()));
+            let mut returned = channel.slot_return().unwrap();
+            assert!(channel.slot_return().is_none());
+            let (reader, writer) = channel.split();
+            drop(reader);
+            if peer_first {
+                drop(engine);
+                assert!(slots.take().is_err());
+                assert_eq!(returned.try_recv(), Err(TryRecvError::Empty));
+                drop(writer);
+            } else {
+                drop(writer);
+                assert!(slots.take().is_err());
+                assert_eq!(returned.try_recv(), Err(TryRecvError::Empty));
+                drop(engine);
+            }
+            returned.await.unwrap();
+            assert!(slots.take().is_ok());
+        }
+    }
 
     type WriteFixture = (
         ChannelWriteHalf<(ChannelId, ChannelMsg)>,

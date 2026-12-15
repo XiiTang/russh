@@ -26,16 +26,22 @@ impl ChannelSlots {
         self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
             (held < self.maximum).then(|| held + 1)
         }).map_err(|_| crate::Error::ChannelCapacity { maximum: self.maximum })?;
-        Ok(ChannelSlot(self.clone()))
+        Ok(ChannelSlot { slots: self.clone(), returned: None })
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct ChannelSlot(Arc<ChannelSlots>);
+pub(crate) struct ChannelSlot {
+    slots: Arc<ChannelSlots>,
+    returned: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 impl Drop for ChannelSlot {
     fn drop(&mut self) {
-        self.0.held.fetch_sub(1, Ordering::Relaxed);
+        self.slots.held.fetch_sub(1, Ordering::Relaxed);
+        if let Some(returned) = self.returned.take() {
+            let _ = returned.send(());
+        }
     }
 }
 
@@ -116,6 +122,19 @@ impl Handles {
 /// Held by a channel's read half.
 #[derive(Debug)]
 pub(crate) struct ReaderHold(Arc<Handles>);
+
+impl ReaderHold {
+    pub(super) fn slot_return(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut held = self.0.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = held.as_mut()?;
+        if slot.returned.is_some() {
+            return None;
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        slot.returned = Some(sender);
+        Some(receiver)
+    }
+}
 
 impl Drop for ReaderHold {
     fn drop(&mut self) {

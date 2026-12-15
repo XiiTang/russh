@@ -7,6 +7,21 @@ fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
+## Observe return of a limited channel slot
+
+Upstream v0.66.1 has no channel slot counter. The Boundless capacity patch
+holds a confirmed channel's slot across engine, reader and writer references.
+Surrender can precede the last reference in either close order. At the limit,
+a replacement OPEN can still fail after surrender. Boundless
+`src/protocols/ssh/channel.rs` uses `Channel::slot_return` before splitting
+a local or accepted forwarded channel. One optional observer receives the
+existing slot's post-decrement notification without retaining a handle.
+This changes no admission, cancellation, timeout, close, retry or error path.
+
+`channels::tests::slot_return_waits_for_the_last_hold_and_allows_immediate_admission`
+checks both last holders and first-attempt admission. Retire this attachment
+with the capacity patch or when the same observation is available upstream.
+
 ## Upstream defect fix — incoming channel open ordering
 
 Upstream 0.66.1 checks the priority queue before taking the next batched
