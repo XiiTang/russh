@@ -47,7 +47,7 @@ use futures::task::{Context, Poll};
 use kex::ClientKex;
 use log::{debug, error, trace, warn};
 use russh_util::time::Instant;
-use ssh_encoding::{Decode, Encode};
+use ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::pin;
@@ -1617,7 +1617,7 @@ impl Session {
         &mut self,
         pkt: &IncomingSshPacket,
     ) -> Result<RemoteDisconnectInfo, Error> {
-        let mut r = &pkt.buffer[..];
+        let mut r = Decoder::new(&pkt.buffer[..])?;
         u8::decode(&mut r)?; // skip message type
         self.common.disconnected = true;
 
@@ -2135,7 +2135,7 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
@@ -2151,7 +2151,7 @@ mod tests {
     use crate::helpers::EncodedExt;
     use crate::kex::{KEXES, NONE};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
+    use crate::sshbuffer::{PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2269,7 +2269,7 @@ mod tests {
 
         let written = session.common.encrypted.as_ref().unwrap().write.to_vec();
         let packet_len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
-        let mut payload = &written[4..4 + packet_len];
+        let mut payload = Decoder::new(&written[4..4 + packet_len]).unwrap();
 
         assert_eq!(
             u8::decode(&mut payload).unwrap(),
@@ -2288,7 +2288,7 @@ mod tests {
             Vec::<u8>::decode(&mut payload).unwrap(),
             host_key.public_key().to_bytes().unwrap()
         );
-        assert!(payload.is_empty());
+        assert!(payload.is_finished());
 
         assert!(matches!(
             session.open_global_requests.front(),
