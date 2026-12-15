@@ -675,16 +675,22 @@ mod tests {
         let mut session = test_authenticated_session();
         let mut handler = ChannelCallbackProbe::default();
         let allocated_port = 12345u32;
-        let mut packet = vec![msg::REQUEST_SUCCESS];
-        allocated_port.encode(&mut packet).unwrap();
+        let empty = vec![msg::REQUEST_SUCCESS];
+        let mut with_port = empty.clone();
+        allocated_port.encode(&mut with_port).unwrap();
 
-        for (requested_port, expected) in [(23456, 0), (0, allocated_port)] {
+        for (requested_port, packet, expected) in [
+            (23456, &with_port, Some(0)),
+            (0, &with_port, Some(allocated_port)),
+            (23456, &empty, Some(0)),
+            (0, &empty, None),
+        ] {
             let (return_channel, mut reply) = tokio::sync::oneshot::channel();
             session
                 .tcpip_forward("127.0.0.1", requested_port, Some(return_channel))
                 .unwrap();
-            session.process_packet(&mut handler, &packet).await.unwrap();
-            assert_eq!(reply.try_recv().unwrap(), Some(expected));
+            session.process_packet(&mut handler, packet).await.unwrap();
+            assert_eq!(reply.try_recv().unwrap(), expected);
         }
     }
 
@@ -2066,7 +2072,7 @@ impl Session {
                         return_channel,
                         allocate_port,
                     }) => {
-                        let result = if !allocate_port || r.is_finished() {
+                        let result = if !allocate_port {
                             // RFC 4254 §7.1 only defines a reply port for allocations.
                             Some(0)
                         } else {

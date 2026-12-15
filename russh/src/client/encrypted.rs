@@ -1003,7 +1003,7 @@ impl Session {
                         return_channel,
                         allocate_port,
                     }) => {
-                        let result = if !allocate_port || r.is_empty() {
+                        let result = if !allocate_port {
                             // RFC 4254 §7.1 only defines a reply port for allocations.
                             Some(0)
                         } else {
