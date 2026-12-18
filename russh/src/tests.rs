@@ -1245,7 +1245,7 @@ pub(crate) mod raw_no_crypto {
 
     #[tokio::test]
     async fn a_fixed_forward_success_ignores_extra_payload() {
-        let (session, server) = forwarding_success_with_extra_payload().await;
+        let (session, server) = forwarding_success(false).await;
         assert_eq!(session.tcpip_forward("127.0.0.1", 4001).await.unwrap(), 0);
         assert_eq!(session.tcpip_forward("127.0.0.1", 4002).await.unwrap(), 0);
         drop(session);
@@ -1258,19 +1258,23 @@ pub(crate) mod raw_no_crypto {
     /// An undecodable allocation result is a protocol error, not a refusal.
     #[tokio::test]
     async fn an_undecodable_forward_success_ends_the_session() {
-        let (session, server) = forwarding_success_with_extra_payload().await;
-        assert!(matches!(
-            session.tcpip_forward("127.0.0.1", 0).await,
-            Err(Error::Disconnect)
-        ));
-        drop(session);
-        tokio::time::timeout(Duration::from_secs(3), server)
-            .await
-            .expect("the raw server sees the session end")
-            .unwrap();
+        for empty in [true, false] {
+            let (session, server) = forwarding_success(empty).await;
+            assert!(matches!(
+                session.tcpip_forward("127.0.0.1", 0).await,
+                Err(Error::Disconnect)
+            ));
+            assert!(matches!(session.await, Err(Error::SshEncoding(_))));
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("the raw server sees the session end")
+                .unwrap();
+        }
     }
 
-    async fn forwarding_success_with_extra_payload() -> (
+    async fn forwarding_success(
+        empty: bool,
+    ) -> (
         client::Handle<impl client::Handler<Error = Error>>,
         tokio::task::JoinHandle<()>,
     ) {
@@ -1306,7 +1310,7 @@ pub(crate) mod raw_no_crypto {
                         accept
                     }
                     Some(&MSG_USERAUTH_REQUEST) => vec![MSG_USERAUTH_SUCCESS],
-                    // The allocated port, then bytes the reply does not have.
+                    Some(&MSG_GLOBAL_REQUEST) if empty => vec![MSG_REQUEST_SUCCESS],
                     Some(&MSG_GLOBAL_REQUEST) => {
                         let mut success = vec![MSG_REQUEST_SUCCESS];
                         push_u32(&mut success, 4000);

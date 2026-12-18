@@ -1165,3 +1165,20 @@ unconfirmed slot even if another sender still holds the queue.
 The `staged_open` tests in `russh/src/client/mod.rs` and `tests/lifecycle.rs`
 cover queue withdrawal, late grants, refusal, loss before and after send, paired Open and
 Close, managed takeover and incoming release behind a queue fence.
+
+### Empty dynamic forwarding confirmation
+
+The tcpip-forward patch also requires the allocated uint32 on every dynamic
+success (RFC 4254 §7.1). Upstream accepts an empty success as port zero.
+Boundless src/protocols/ssh/forward.rs would then arm cancellation without
+a known endpoint. Fail decoding and end the session as for a truncated or
+overlong allocation. Keep fixed-port success, REQUEST_FAILURE, caller
+withdrawal, timeouts and native retirement unchanged. See
+[upstream #872](https://github.com/Eugeny/russh/pull/872) and the raw
+an_undecodable_forward_success_ends_the_session and fixed-port tests.
+
+The client_receive_window regression for Boundless SSH channel reads
+observes a blocked packet, then correlates a keepalive reply before the
+sibling and exact tail. The managed_channels regression for SSH streams
+polls a zero-credit write, fills the application queue behind one blocked
+dispatch and polls the next send before Drop. Both are test-only changes.

@@ -1061,7 +1061,7 @@ impl Session {
                     Some(GlobalRequestResponse::TcpIpForward { reply, allocate_port }) => {
                         // The fixed reply confirms the requested endpoint. Only
                         // a request for allocation interprets reply data.
-                        let port = if !allocate_port || r.is_finished() {
+                        let port = if !allocate_port {
                             0
                         } else {
                             let port = map_err!(u32::decode(&mut r))?;

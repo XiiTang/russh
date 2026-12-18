@@ -1,6 +1,6 @@
 use russh::{ChannelMsg, server};
 use std::{sync::Arc, time::Duration};
-struct Peer;
+struct Peer(Option<tokio::sync::oneshot::Sender<()>>);
 impl server::Handler for Peer {
     type Error = russh::Error;
     async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
@@ -23,9 +23,15 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         session.channel_success(id)?;
         if command == b"bulk" {
+            // Four packets spend all 64 bytes. The fifth must wait for credit.
+            for i in 0..5u8 {
+                session.data(id, vec![i; 16])?;
+            }
+            assert!(session.has_pending_data(id));
+            self.0.take().unwrap().send(()).unwrap();
             let handle = session.handle();
             tokio::spawn(async move {
-                for i in 0..128u8 {
+                for i in 5..128u8 {
                     if handle.data(id, vec![i; 16]).await.is_err() {
                         return;
                     }
@@ -56,16 +62,23 @@ async fn unread_channel_keeps_sibling_and_keepalive_live_then_delivers_exact_tai
         use russh::keys::ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
         let key = russh::keys::PrivateKey::from(Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&[19;32])));
         let (left, right) = tokio::io::duplex(65536);
+        let (blocked, exhausted) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let config = server::Config { keys: vec![key], auth_rejection_time: Duration::ZERO, event_buffer_size: 1, ..Default::default() };
-            server::run_stream(Arc::new(config), right, Peer).await.unwrap().await
+            server::run_stream(Arc::new(config), right, Peer(Some(blocked))).await.unwrap().await
         });
-        let config = russh::client::Config { window_size: 64, maximum_packet_size: 32, channel_buffer_size: 1, keepalive_interval: Some(Duration::from_millis(30)), keepalive_max: 3, ..Default::default() };
+        let config = russh::client::Config { window_size: 64, maximum_packet_size: 32, channel_buffer_size: 1, ..Default::default() };
         let mut client = russh::client::connect_stream(Arc::new(config), left, Trusted).await.unwrap();
         assert!(client.authenticate_none("test").await.unwrap().success());
         let mut bulk = client.channel_open_session().await.unwrap();
         bulk.exec(true, b"bulk".as_slice()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        exhausted.await.unwrap();
+        // The server answers this extension with REQUEST_FAILURE. Only a
+        // matched reply proves the inbound loop still advances.
+        assert!(matches!(
+            client.send_global_request("keepalive@openssh.com", &[], true).await,
+            Err(russh::Error::RequestDenied)
+        ));
         let mut sibling = client.channel_open_session().await.unwrap();
         sibling.exec(true, b"small".as_slice()).await.unwrap();
         assert!(matches!(sibling.wait().await, Some(ChannelMsg::Success)));
@@ -116,7 +129,7 @@ async fn channel_window_notifications_and_the_receive_adjustment_hook_remain_rea
         let server = tokio::spawn(async move {
             let config = server::Config { keys: vec![key], window_size: 64, maximum_packet_size: 32,
                 auth_rejection_time: Duration::ZERO, ..Default::default() };
-            server::run_stream(Arc::new(config), right, Peer).await.unwrap().await
+            server::run_stream(Arc::new(config), right, Peer(None)).await.unwrap().await
         });
         let (adjusted, mut adjustments) = tokio::sync::mpsc::unbounded_channel();
         let config = russh::client::Config { window_size: 64, maximum_packet_size: 32, ..Default::default() };
@@ -171,7 +184,7 @@ async fn unread_upload_credit_notifications_do_not_close_the_channel() {
                 auth_rejection_time: Duration::ZERO,
                 ..Default::default()
             };
-            server::run_stream(Arc::new(config), right, Peer)
+            server::run_stream(Arc::new(config), right, Peer(None))
                 .await
                 .unwrap()
                 .await

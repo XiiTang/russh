@@ -99,32 +99,23 @@ async fn cancelled_open_and_window_blocked_stream_close_in_engine_with_live_sibl
     let sibling = client.channel_open_session_managed().await.unwrap();
     let channel = client.channel_open_session_managed().await.unwrap();
     let id = channel.id();
+    assert_eq!(channel.writable_packet_size().await, 0);
     let mut stream = channel.into_stream();
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            stream.write_all(b"blocked by peer window")
-        )
-        .await
-        .is_err()
+        futures::poll!(std::pin::pin!(stream.write_all(b"blocked by peer window"))).is_pending()
     );
-    // Exercise the native engine's pending-data queue too, then fill the
-    // bounded application queue. The close notification bypasses both.
-    let mut admitted = 0;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), async {
-            for _ in 0..64 {
-                client
-                    .data(id, bytes::Bytes::from_static(b"pending"))
-                    .await
-                    .unwrap();
-                admitted += 1;
-            }
-        })
-        .await
-        .is_err()
-    );
-    assert!((10..64).contains(&admitted));
+    // One dispatch stalls in the engine at zero credit. Completing eleven
+    // sends through the ten-slot queue proves the first was consumed.
+    let send = || client.data(id, bytes::Bytes::from_static(b"pending"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        send().await.unwrap();
+        for _ in 0..10 {
+            send().await.unwrap();
+        }
+        assert!(futures::poll!(std::pin::pin!(send())).is_pending());
+    })
+    .await
+    .unwrap();
     drop(stream);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), closed.recv())
