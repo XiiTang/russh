@@ -1,15 +1,36 @@
 # Boundless patches
 
-Based on upstream `v0.66.1` (`047b5ae8b3`).
+Based on upstream `v0.66.2` (`783e717`).
 `main` mirrors upstream; every commit Boundless pins is on `boundless`.
 Retain upstream history and licenses; keep application behavior outside this
 fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
+## Rebuild on 0.66.2
+
+`git diff v0.66.1 0c69f72` (the previous `boundless`) was applied to the
+v0.66.2 tag in one commit, and the previous tip is merged with `-s ours` so
+every earlier pin stays reachable. Upstream 0.66.2 adds `53a05d2` (zlib stream
+end refused inside a packet, #855), `e1690db` (ssh-key 0.7.0 and
+ssh-encoding 0.4.1 stable releases, manifest and lock only) and `734dccc`
+(`Session::request_hostkeys_prove` public).
+
+Only `russh/src/compression.rs` conflicted. The fork's refusal, its test
+`a_stream_end_inside_a_packet_is_refused` and its flush edits to
+`decompressed_packet_at_limit_is_accepted` and the client and server
+`compressed_debug_payload` helpers are retired: upstream's own code and test
+do the same. The distinct error value stays; see "Distinct error for a zlib
+stream end" below. Every other patch applied unchanged. The certificate
+nesting retirement of the 0.66.1 rebuild still rests on ssh-key's structural
+decoding; its regressions run against ssh-key 0.7.0, the version this tree
+and Boundless lock.
+
+Validation: recorded with the Boundless pin commit.
+
 ## Observe return of a limited channel slot
 
-Upstream v0.66.1 has no channel slot counter. The Boundless capacity patch
+Upstream v0.66.2 has no channel slot counter. The Boundless capacity patch
 holds a confirmed channel's slot across engine, reader and writer references.
 Surrender can precede the last reference in either close order. At the limit,
 a replacement OPEN can still fail after surrender. Boundless
@@ -24,7 +45,7 @@ with the capacity patch or when the same observation is available upstream.
 
 ## Upstream defect fix — incoming channel open ordering
 
-Upstream 0.66.1 checks the priority queue before taking the next batched
+Upstream 0.66.2 checks the priority queue before taking the next batched
 application message: in the client from `inbound_channel_receiver` and from
 `receiver`, and in the server backlog loop from `receiver`. If an accept and
 the first request or `Handle::data` arrive in that gap, the channel is still
@@ -341,47 +362,28 @@ all five host-certificate tests. Workspace all-targets strict Clippy exits 0
 in default and Boundless feature modes; cargo fmt and direct key.rs rustfmt
 checks exit 0. No test assertion or production depth refusal is weakened.
 
-## A zlib stream end inside a packet is refused (Boundless #443)
+## Distinct error for a zlib stream end (Boundless #443)
 
 SSH keeps one zlib stream across packets and flushes it at each packet
-boundary (RFC 4253 section 6.2); no sender ends it. Upstream 0.65.0
-(`183a22e`) `compression::Decompress::decompress` breaks out of its inflate
-loop on `flate2::Status::StreamEnd` without checking the input it consumed,
-and returns the output decoded so far. A peer that ends the stream after a
-complete message and appends bytes in the same packet therefore has the
-message dispatched without those bytes, so the message's own end check never
-sees them. Every later packet on that context decodes to nothing, and both
-receive loops skip an empty payload, so the rest of the session's input is
-silently lost. A scratch reproduction at `c7ba656` (flate2 1.1.9, miniz_oxide
-0.8.9) returned the 14-byte CHANNEL_DATA from a 31-byte packet that also held
-a second zlib stream, and `Ok` with no bytes for the next ordinary packet.
+boundary (RFC 4253 section 6.2); no sender ends it. Upstream 0.66.2
+(`53a05d2`, #855) refuses a stream end inside a packet in the `StreamEnd` arm
+of `compression::Decompress::decompress`, with bytes after it or exactly at
+the packet's end, as OpenSSH's `uncompress_buffer` does. Earlier releases
+delivered the packet short and lost the rest of the session's input; the fork
+carried the refusal from 0.65 until 0.66.2 released it.
 
-OpenSSH `packet.c::uncompress_buffer` sends `Z_STREAM_END` to its default
-error arm (`SSH_ERR_INTERNAL_ERROR`) and does not deliver the packet. Do the
-same at the one inbound check point: the Zlib arm of `Decompress::decompress`
-returns the new `Error::CompressedStreamEnd` (feature `flate2`, like
-`Decompress`) on any stream end, with bytes after it or exactly at the packet's
-end. `flate2::DecompressError` has no public constructor, and no existing
-variant says the peer's compression is malformed. Both `client::Session` and
-`server::Session` call `maybe_decompress` before dispatching, so the error
-ends the session before any handler or channel sees the packet. The
-`Ok`/`BufError` loop, the size limit, empty input and rekey's fresh stream
-(neither russh nor OpenSSH ends the old one) are unchanged. Retire this patch
-when upstream refuses a stream end.
-
-`compression::tests::a_stream_end_inside_a_packet_is_refused` round-trips two
-sync-flushed packets on one context, then refuses a stream end followed by a
-second zlib stream and one exactly at the packet's end. Without the patch it
-fails (exit 101, `Ok` with the truncated message). The upstream fixtures
-`decompressed_packet_at_limit_is_accepted` and the client and server
-`compressed_debug_payload` helpers encoded a finished stream, which the patch
-refuses; they now flush the stream as an SSH packet does, with unchanged
-assertions. On macOS arm64 / Rust 1.97.0:
-`cargo +1.97.0 test -p russh --lib --tests --no-default-features --features ring,rsa,flate2`
-exits 0 (295 tests); `cargo +1.97.0 fmt --all --check` and workspace
-all-targets strict Clippy in default and Boundless feature modes exit 0.
-Boundless classifies the error as the peer's malformed packet and tests the
-effect against AsyncSSH 2.24.0.
+Upstream returns `Error::Inconsistent`, which russh also returns for its own
+invariant failures. Boundless `src/protocols/ssh/native.rs` reports the
+stream end as the peer's malformed packet and every other `Inconsistent` as a
+library failure, so it needs the stream end named. The patch keeps
+`Error::CompressedStreamEnd` (feature `flate2`, like `Decompress`) and changes
+only the error upstream's arm returns and the error upstream's test
+`compression::tests::stream_end_inside_a_packet_is_rejected` asserts. The
+refusal, its check point, the size limit and every other path are upstream's.
+Retire the patch when upstream gives the stream end its own error.
+Boundless's `a_malformed_compressed_packet_is_the_peers` checks the
+classification, and `a_zlib_stream_end_inside_a_packet_ends_the_connection`
+checks the effect against AsyncSSH.
 
 ## Correlated channel refusals and complete authentication facts (W4b/W5-D3)
 
