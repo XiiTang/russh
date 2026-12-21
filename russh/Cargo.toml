@@ -214,6 +214,9 @@ rsa = ["key-rsa"]
 sntrup = ["kex-sntrup"]
 
 _bench = ["dep:criterion"]
+# Fixture-only server hooks for downstream regression tests; never enabled in
+# packaged builds.
+test-support = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["io-util", "rt", "time", "net"] }

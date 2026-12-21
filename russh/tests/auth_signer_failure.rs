@@ -43,12 +43,12 @@ impl server::Handler for AcceptAnyKeyServer {
 #[derive(Debug)]
 enum NoSignature {
     Refused,
-    Send(russh::SendError),
+    Session,
 }
 
-impl From<russh::SendError> for NoSignature {
-    fn from(e: russh::SendError) -> Self {
-        Self::Send(e)
+impl From<russh::Error> for NoSignature {
+    fn from(_: russh::Error) -> Self {
+        Self::Session
     }
 }
 

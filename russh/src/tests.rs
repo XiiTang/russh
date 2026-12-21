@@ -4,6 +4,20 @@ use futures::Future;
 
 use super::*;
 
+pub(crate) fn assert_confirmation_then_data(written: &[u8]) {
+    use ssh_encoding::{Decode, Decoder};
+
+    let mut wire = Decoder::new(written).unwrap();
+    let confirmation = Vec::<u8>::decode(&mut wire).unwrap();
+    assert_eq!(confirmation.first(), Some(&msg::CHANNEL_OPEN_CONFIRMATION));
+    let packet = Vec::<u8>::decode(&mut wire).unwrap();
+    let mut data = Decoder::new(packet.as_slice()).unwrap();
+    assert_eq!(u8::decode(&mut data).unwrap(), msg::CHANNEL_DATA);
+    assert_eq!(u32::decode(&mut data).unwrap(), 42);
+    assert_eq!(String::decode(&mut data).unwrap(), "hello");
+    assert!(wire.is_finished());
+}
+
 #[cfg(feature = "flate2")]
 mod compress {
     use std::borrow::Cow;
@@ -121,7 +135,7 @@ mod compress {
                 let mut clients = self.clients.lock().unwrap();
                 clients.insert((self.id, channel.id()), session.handle());
             }
-            reply.accept().await;
+            reply.accept().await?;
             Ok(())
         }
         async fn auth_publickey(
@@ -251,7 +265,9 @@ mod channels {
     #[tokio::test]
     async fn test_server_channels() {
         #[derive(Debug)]
-        struct Client {}
+        struct Client {
+            channel: Option<crate::Channel<client::Msg>>,
+        }
 
         impl client::Handler for Client {
             type Error = crate::Error;
@@ -261,6 +277,17 @@ mod channels {
                 _server_public_key: &PublicKeyOrCertificate,
             ) -> Result<bool, Self::Error> {
                 Ok(true)
+            }
+
+            async fn server_channel_open_session(
+                &mut self,
+                channel: crate::Channel<client::Msg>,
+                reply: client::ChannelOpenHandle,
+                _: &mut client::Session,
+            ) -> Result<(), Self::Error> {
+                self.channel = Some(channel);
+                reply.accept().await?;
+                Ok(())
             }
 
             async fn data(
@@ -308,7 +335,7 @@ mod channels {
         let mut sh = ServerHandle { did_auth: None };
         let a = sh.get_auth_waiter();
         test_session(
-            Client {},
+            Client { channel: None },
             sh,
             |c| async move { c },
             |s| async move {
@@ -438,7 +465,7 @@ mod channels {
                     println!("channel open session {a:?}");
                     a.send(channel).unwrap();
                 }
-                reply.accept().await;
+                reply.accept().await?;
                 Ok(())
             }
         }
@@ -520,7 +547,7 @@ mod channels {
                 reply: server::ChannelOpenHandle,
                 _session: &mut Session,
             ) -> Result<(), Self::Error> {
-                reply.accept().await;
+                reply.accept().await?;
                 tokio::spawn(async move {
                     while let Some(msg) = channel.wait().await {
                         match msg {
@@ -609,7 +636,7 @@ mod channels {
                 if let Some(tx) = self.channel.take() {
                     tx.send(channel).unwrap();
                 }
-                reply.accept().await;
+                reply.accept().await?;
                 Ok(())
             }
         }
@@ -692,7 +719,7 @@ mod channels {
                     println!("channel open session {a:?}");
                     a.send(channel).unwrap();
                 }
-                reply.accept().await;
+                reply.accept().await?;
                 Ok(())
             }
         }
@@ -799,7 +826,7 @@ mod channels {
                 reply: server::ChannelOpenHandle,
                 session: &mut Session,
             ) -> Result<(), Self::Error> {
-                reply.accept().await;
+                reply.accept().await?;
 
                 let seen = self.seen.clone();
                 let handle = session.handle();
@@ -1216,6 +1243,96 @@ pub(crate) mod raw_no_crypto {
         ));
     }
 
+    #[tokio::test]
+    async fn a_fixed_forward_success_ignores_extra_payload() {
+        let (session, server) = forwarding_success(false).await;
+        assert_eq!(session.tcpip_forward("127.0.0.1", 4001).await.unwrap(), 0);
+        assert_eq!(session.tcpip_forward("127.0.0.1", 4002).await.unwrap(), 0);
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the raw server sees the session end")
+            .unwrap();
+    }
+
+    /// An undecodable allocation result is a protocol error, not a refusal.
+    #[tokio::test]
+    async fn an_undecodable_forward_success_ends_the_session() {
+        for empty in [true, false] {
+            let (session, server) = forwarding_success(empty).await;
+            assert!(matches!(
+                session.tcpip_forward("127.0.0.1", 0).await,
+                Err(Error::Disconnect)
+            ));
+            assert!(matches!(session.await, Err(Error::SshEncoding(_))));
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("the raw server sees the session end")
+                .unwrap();
+        }
+    }
+
+    async fn forwarding_success(
+        empty: bool,
+    ) -> (
+        client::Handle<impl client::Handler<Error = Error>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        const MSG_GLOBAL_REQUEST: u8 = 80;
+        const MSG_REQUEST_SUCCESS: u8 = 81;
+        struct Trusting;
+        impl client::Handler for Trusting {
+            type Error = Error;
+            async fn check_server_key(
+                &mut self,
+                _: &crate::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-raw-server\r\n").await.unwrap();
+            read_ssh_id(&mut stream).await.unwrap();
+            stream
+                .write_all(&ssh_packet(&kexinit_payload("none")))
+                .await
+                .unwrap();
+            while let Ok(payload) = read_packet(&mut stream).await {
+                let reply = match payload.first() {
+                    // With the none kex the client ends the exchange with its
+                    // own NEWKEYS and expects none back.
+                    Some(&MSG_SERVICE_REQUEST) => {
+                        let mut accept = vec![MSG_SERVICE_ACCEPT];
+                        encode_string(&mut accept, b"ssh-userauth");
+                        accept
+                    }
+                    Some(&MSG_USERAUTH_REQUEST) => vec![MSG_USERAUTH_SUCCESS],
+                    Some(&MSG_GLOBAL_REQUEST) if empty => vec![MSG_REQUEST_SUCCESS],
+                    Some(&MSG_GLOBAL_REQUEST) => {
+                        let mut success = vec![MSG_REQUEST_SUCCESS];
+                        push_u32(&mut success, 4000);
+                        push_u32(&mut success, 7);
+                        success
+                    }
+                    _ => continue,
+                };
+                stream.write_all(&ssh_packet(&reply)).await.unwrap();
+            }
+        });
+        let config = client::Config {
+            preferred: no_crypto_preferred(),
+            ..Default::default()
+        };
+        let mut session = client::connect(Arc::new(config), addr, Trusting)
+            .await
+            .unwrap();
+        assert!(session.authenticate_none("raw").await.unwrap().success());
+        (session, server)
+    }
+
     fn no_crypto_server_config() -> Arc<server::Config> {
         let mut config = server::Config::default();
         config.inactivity_timeout = None;
@@ -1354,9 +1471,13 @@ pub(crate) mod raw_no_crypto {
         tokio::time::timeout(Duration::from_secs(3), future).await
     }
 
-    pub(crate) async fn capture_panics<T>(future: impl Future<Output = T>) -> (T, bool) {
-        static PANIC_HOOK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    // Tests that deliberately panic must also exclude the global capture hook.
+    pub(crate) static PANIC_HOOK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+    // Its sole async caller owns a test runtime; the competing synchronous
+    // poison test runs on a different test thread. Keep the hook through
+    // native completion, as the fixture promises.
+    pub(crate) async fn capture_panics<T>(future: impl Future<Output = T>) -> (T, bool) {
         let _guard = PANIC_HOOK_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
@@ -1449,7 +1570,7 @@ pub(crate) mod raw_no_crypto {
             _session: &mut server::Session,
         ) -> Result<(), Self::Error> {
             self.record("channel_open_session");
-            reply.accept().await;
+            reply.accept().await?;
             Ok(())
         }
 
@@ -1761,7 +1882,7 @@ mod rekey_under_load {
             reply: server::ChannelOpenHandle,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
-            reply.accept().await;
+            reply.accept().await?;
             Ok(())
         }
 
@@ -1899,5 +2020,219 @@ mod attached_server_session {
         let mut rest = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut rest));
         read.await.expect("stream still open").unwrap();
+    }
+}
+
+/// A re-exchange presents the host key again: the first identity keeps its
+/// verdict, a changed one is asked of the client handler, and a refused one
+/// ends the session before its keys protect traffic.
+mod rekey_host_key {
+    use std::sync::{Arc, Mutex};
+
+    use keys::PrivateKeyWithHashAlg;
+    use ssh_key::PrivateKey;
+
+    use super::*;
+    use crate::cert::PublicKeyOrCertificate;
+    use crate::server::Session;
+
+    /// Trusts only `trusted`, and records every key it is asked about and
+    /// how the session ended.
+    struct Client {
+        trusted: Vec<ssh_key::PublicKey>,
+        asked: Arc<Mutex<Vec<ssh_key::PublicKey>>>,
+        ended: Arc<Mutex<Option<String>>>,
+        disconnected: Arc<tokio::sync::Notify>,
+    }
+
+    impl client::Handler for Client {
+        type Error = crate::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+                return Ok(false);
+            };
+            self.asked.lock().unwrap().push(key.clone());
+            Ok(self
+                .trusted
+                .iter()
+                .any(|trusted| trusted.key_data() == key.key_data()))
+        }
+
+        async fn disconnected(
+            &mut self,
+            reason: client::DisconnectReason<Self::Error>,
+        ) -> Result<(), Self::Error> {
+            if let client::DisconnectReason::Error(error) = &reason {
+                *self.ended.lock().unwrap() = Some(format!("{error:?}"));
+            }
+            self.disconnected.notify_one();
+            match reason {
+                client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+                client::DisconnectReason::Error(error) => Err(error),
+            }
+        }
+    }
+
+    /// Echoes channel data. `switch` makes the session present `next` from
+    /// its next exchange on, then answers `switched`.
+    struct Server {
+        next: PrivateKey,
+    }
+
+    impl server::Handler for Server {
+        type Error = crate::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await?;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if data == b"switch" {
+                assert!(session.set_host_keys_for_tests(vec![self.next.clone()]));
+                session.data(channel, b"switched".to_vec())?;
+            } else {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn echo(channel: &mut Channel<client::Msg>, data: &[u8]) -> Option<Vec<u8>> {
+        channel.data(data).await.ok()?;
+        loop {
+            match channel.wait().await? {
+                ChannelMsg::Data { data } => return Some(data.to_vec()),
+                ChannelMsg::WindowAdjusted { .. } => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// Connects with `first` as the server key and `trusted` as the client's
+    /// trust, switches the server to `second`, re-keys, and reports the keys
+    /// the client was asked about, whether data still flows, and the end.
+    async fn rekey(
+        first: &PrivateKey,
+        second: &PrivateKey,
+        trusted: Vec<ssh_key::PublicKey>,
+    ) -> (Vec<ssh_key::PublicKey>, Option<Vec<u8>>, Option<String>) {
+        let _ = env_logger::try_init();
+        let mut config = server::Config {
+            inactivity_timeout: None,
+            ..Default::default()
+        };
+        config.keys.push(first.clone());
+        let config = Arc::new(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let next = second.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = server::run_stream(config, socket, Server { next })
+                .await
+                .unwrap()
+                .await;
+        });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(Mutex::new(None));
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let mut session = client::connect(
+            Arc::new(client::Config::default()),
+            addr,
+            Client {
+                trusted,
+                asked: asked.clone(),
+                ended: ended.clone(),
+                disconnected: disconnected.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let user = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        assert!(session
+            .authenticate_publickey("user", PrivateKeyWithHashAlg::new(Arc::new(user), None))
+            .await
+            .unwrap()
+            .success());
+        let mut channel = session.channel_open_session().await.unwrap();
+        assert_eq!(echo(&mut channel, b"switch").await.unwrap(), b"switched");
+        session.rekey_soon().await.unwrap();
+        // Data written after the re-key request travels under whichever keys
+        // the exchange installs; with a refused exchange it never arrives.
+        let echoed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            echo(&mut channel, b"after"),
+        )
+        .await
+        .unwrap();
+        if echoed.is_none() {
+            tokio::time::timeout(std::time::Duration::from_secs(10), disconnected.notified())
+                .await
+                .unwrap();
+        }
+        let asked = asked.lock().unwrap().clone();
+        let ended = ended.lock().unwrap().clone();
+        (asked, echoed, ended)
+    }
+
+    #[tokio::test]
+    async fn the_same_host_key_keeps_its_first_verdict() {
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let (asked, echoed, ended) =
+            rekey(&key, &key, vec![key.public_key().clone()]).await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(echoed.unwrap(), b"after");
+        assert_eq!(ended, None);
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_the_client_trusts_is_asked_and_accepted() {
+        let first = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let second = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let (asked, echoed, ended) = rekey(
+            &first,
+            &second,
+            vec![first.public_key().clone(), second.public_key().clone()],
+        )
+        .await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].key_data(), second.public_key().key_data());
+        assert_eq!(echoed.unwrap(), b"after");
+        assert_eq!(ended, None);
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_the_client_refuses_ends_the_session() {
+        let first = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let second = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let (asked, echoed, ended) =
+            rekey(&first, &second, vec![first.public_key().clone()]).await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].key_data(), second.public_key().key_data());
+        assert_eq!(echoed, None);
+        assert!(ended.as_deref().is_some_and(|ended| ended.contains("UnknownKey")), "{ended:?}");
     }
 }

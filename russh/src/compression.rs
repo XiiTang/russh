@@ -221,7 +221,7 @@ mod tests {
             let mut output = Vec::new();
             let result = decompressor.decompress(&packet, &mut output);
             assert!(
-                matches!(result, Err(crate::Error::Inconsistent)),
+                matches!(result, Err(crate::Error::CompressedStreamEnd)),
                 "trailing {trailing}: {result:?}"
             );
         }
@@ -439,7 +439,7 @@ impl Decompress {
                         // whole session (RFC 4253 section 6.2), so a stream
                         // end inside a packet is invalid.
                         flate2::Status::StreamEnd => {
-                            return Err(crate::Error::Inconsistent);
+                            return Err(crate::Error::CompressedStreamEnd);
                         }
                     }
                 }
