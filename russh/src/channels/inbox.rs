@@ -77,7 +77,7 @@ impl Inbox {
             ) {
                 return Ok(());
             }
-            // Writer credit and the adjustment callback have already run.
+            // Writer credit has already increased and waiting writers have been woken.
             // Keep the old best-effort bound without spending required slots.
             if matches!(message, ChannelMsg::WindowAdjusted { .. }) {
                 if state.adjustments + state.controls >= self.control_limit {
