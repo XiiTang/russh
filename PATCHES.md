@@ -1196,3 +1196,17 @@ controls still closes only that channel. Boundless ssh/channel.rs ignores
 credit and needs ExitStatus, EOF and Close after uploads. See
 unread_credit_cannot_displace_exit_status_eof_or_close and
 required_control_overflow_reports_the_typed_tail_once. Retire with Inbox.
+
+## In-flight data during client rekey (Boundless #3493)
+
+Backport the client pending limit from upstream e009f43b and its u64
+accounting in v0.67.1. Remove on updating to that release. Boundless
+src/protocols/ssh/mod.rs grants each channel a receive window. Upstream
+0.66.2 ends the whole connection with Pending after two windows including
+headers, even when three channels are using only their own credit. Count
+payload against the aggregate as upstream now does. Keep Pending above
+the adjusted limit, the rejection after peer KEXINIT, and the existing
+cancellation, close and timeout paths. The other changes in e009f43b
+replace channel queues and overlap this fork's read-paced inbox.
+rekey_allows_all_inflight_windows_and_limits_control_traffic covers both
+data forms and excess control traffic through the client packet handler.

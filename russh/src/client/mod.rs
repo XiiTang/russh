@@ -95,7 +95,8 @@ pub struct Session {
     channel_slots: Option<Arc<crate::channels::handles::ChannelSlots>>,
     channels: HashMap<ChannelId, ChannelRef>,
     pending_reads: Vec<Vec<u8>>,
-    pending_len: u32,
+    pending_len: u64,
+    pending_limit: u64,
     managed_close: Arc<tokio::sync::Notify>,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
@@ -1986,6 +1987,7 @@ impl Session {
             channels: HashMap::new(),
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_limit: 0,
             open_global_requests: VecDeque::new(),
             server_sig_algs: None,
             ext_info_count: 0,
@@ -2688,6 +2690,14 @@ impl Session {
     fn begin_rekey(&mut self) -> Result<(), crate::Error> {
         debug!("beginning re-key");
         self.pending_len = 0;
+        // The peer may fill every receive window that it holds before it
+        // sees our KEXINIT
+        let windows = self
+            .common
+            .encrypted
+            .as_ref()
+            .map_or(0, |enc| enc.receive_window_total());
+        self.pending_limit = 2 * u64::from(self.common.config.window_size).max(windows);
         let mut kex = ClientKex::new(
             self.common.config.clone(),
             &self.common.config.client_id,
@@ -2814,9 +2824,16 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                // Only the payload of channel data counts against the receive
+                // windows that the peer was granted
+                let header = match msg_type {
+                    msg::CHANNEL_DATA => 9,
+                    msg::CHANNEL_EXTENDED_DATA => 13,
+                    _ => 0,
+                };
+                let len = pkt.buffer.len().saturating_sub(header);
+                session.pending_len = session.pending_len.saturating_add(len as u64);
+                if session.pending_len > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }
             }
@@ -3595,6 +3612,46 @@ mod tests {
         Arc::get_mut(&mut session.common.config).unwrap().limits = limits;
         session.common.encrypted.as_mut().unwrap().kex =
             KEXES.get(&crate::kex::CURVE25519).unwrap().make();
+    }
+
+    #[tokio::test]
+    async fn rekey_allows_all_inflight_windows_and_limits_control_traffic() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        Arc::get_mut(&mut session.common.config).unwrap().window_size = 32;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        let channels = [(); 3].map(|_| {
+            let id = enc.new_channel(32, 32);
+            enc.channels.get_mut(&id).unwrap().confirmed = true;
+            id
+        });
+        session.initiate_rekey().unwrap();
+        for (index, id) in channels.into_iter().enumerate() {
+            let extended = index == 1;
+            let mut buffer = vec![if extended { msg::CHANNEL_EXTENDED_DATA } else { msg::CHANNEL_DATA }];
+            id.encode(&mut buffer).unwrap();
+            if extended {
+                1u32.encode(&mut buffer).unwrap();
+            }
+            32u32.encode(&mut buffer).unwrap();
+            buffer.extend_from_slice(&[0; 32]);
+            let mut pkt = IncomingSshPacket { buffer, seqn: Wrapping(0) };
+            super::reply(&mut session, &mut TestHandler, &mut None, &mut pkt).await.unwrap();
+        }
+        assert_eq!(session.pending_len, 96);
+        assert_eq!(session.pending_limit, 192);
+        let mut pkt = IncomingSshPacket {
+            buffer: vec![msg::GLOBAL_REQUEST, 0, 0, 0, 1, b'x', 0],
+            seqn: Wrapping(0),
+        };
+        for _ in 0..13 {
+            super::reply(&mut session, &mut TestHandler, &mut None, &mut pkt).await.unwrap();
+        }
+        assert!(matches!(
+            super::reply(&mut session, &mut TestHandler, &mut None, &mut pkt).await,
+            Err(crate::Error::Pending)
+        ));
     }
 
     #[test]

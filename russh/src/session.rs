@@ -367,6 +367,14 @@ impl Encrypted {
         Ok(())
     }
 
+    /// The sum of the receive windows of all channels
+    pub(crate) fn receive_window_total(&self) -> u64 {
+        self.channels
+            .values()
+            .map(|c| u64::from(c.sender_window_size))
+            .sum()
+    }
+
     pub fn sender_window_size(&self, channel: ChannelId) -> usize {
         if let Some(channel) = self.channels.get(&channel) {
             channel.sender_window_size as usize
