@@ -1184,3 +1184,15 @@ observes a blocked packet, then correlates a keepalive reply before the
 sibling and exact tail. The managed_channels regression for SSH streams
 polls a zero-credit write, fills the application queue behind one blocked
 dispatch and polls the next send before Drop. Both are test-only changes.
+
+## Keep upload credit separate from required controls
+
+Boundless #3243 is specific to the client Inbox patch. Upstream 0.67.1
+still uses try_send for informational WindowAdjusted messages and has no
+such overflow terminal. Preserve that best-effort limit and FIFO order.
+Reserve the full control allowance for required messages even while up to
+one allowance of notifications remains unread. Overflow of required
+controls still closes only that channel. Boundless ssh/channel.rs ignores
+credit and needs ExitStatus, EOF and Close after uploads. See
+unread_credit_cannot_displace_exit_status_eof_or_close and
+required_control_overflow_reports_the_typed_tail_once. Retire with Inbox.

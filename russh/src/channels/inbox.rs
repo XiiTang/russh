@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 struct State {
     queue: VecDeque<ChannelMsg>,
     controls: usize,
+    adjustments: usize,
     consumed: u32,
     closed: bool,
     reader_closed: bool,
@@ -45,6 +46,7 @@ impl Inbox {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 controls: 0,
+                adjustments: 0,
                 consumed: 0,
                 closed: false,
                 reader_closed: false,
@@ -75,20 +77,23 @@ impl Inbox {
             ) {
                 return Ok(());
             }
-            if state.controls == self.control_limit {
-                // Upstream drops a full-buffer informational notification.
-                // Credit was already granted and its writer already woken.
-                if matches!(message, ChannelMsg::WindowAdjusted { .. }) {
+            // Writer credit and the adjustment callback have already run.
+            // Keep the old best-effort bound without spending required slots.
+            if matches!(message, ChannelMsg::WindowAdjusted { .. }) {
+                if state.adjustments + state.controls >= self.control_limit {
                     return Err(tokio::sync::mpsc::error::SendError(message));
                 }
+                state.adjustments += 1;
+            } else if state.controls == self.control_limit {
                 state.overflowed = true;
                 self.wake_session.notify_one();
                 if let Some(waker) = state.waker.take() {
                     waker.wake();
                 }
                 return Err(tokio::sync::mpsc::error::SendError(message));
+            } else {
+                state.controls += 1;
             }
-            state.controls += 1;
         }
         state.queue.push_back(message);
         if let Some(waker) = state.waker.take() {
@@ -100,7 +105,9 @@ impl Inbox {
         let mut state = self.state();
         if let Some(message) = state.queue.pop_front() {
             let size = bytes(&message);
-            if size == 0 {
+            if matches!(message, ChannelMsg::WindowAdjusted { .. }) {
+                state.adjustments -= 1;
+            } else if size == 0 {
                 state.controls -= 1;
             } else {
                 state.consumed += size;
@@ -136,6 +143,7 @@ impl Inbox {
         let queued: u32 = state.queue.drain(..).map(|message| bytes(&message)).sum();
         state.consumed += queued;
         state.controls = 0;
+        state.adjustments = 0;
         self.wake_session.notify_one();
     }
     pub(crate) fn close_sender(&self) {
@@ -158,6 +166,28 @@ mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::task::Wake;
+
+    #[test]
+    fn unread_credit_cannot_displace_exit_status_eof_or_close() {
+        let inbox = Inbox::new(Arc::new(Notify::new()), 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        inbox.send(ChannelMsg::Data { data: vec![42].into() }).unwrap();
+        for new_size in 1..=128 {
+            inbox.send(ChannelMsg::WindowAdjusted { new_size }).unwrap();
+        }
+        assert!(inbox.send(ChannelMsg::WindowAdjusted { new_size: 129 }).is_err());
+        inbox.send(ChannelMsg::ExitStatus { exit_status: 7 }).unwrap();
+        inbox.send(ChannelMsg::Eof).unwrap();
+        inbox.send(ChannelMsg::Close).unwrap();
+        assert!(!inbox.overflowed());
+        assert!(matches!(inbox.poll_recv(&mut cx), Poll::Ready(Some(ChannelMsg::Data { .. }))));
+        for expected in 1..=128 {
+            assert!(matches!(inbox.poll_recv(&mut cx), Poll::Ready(Some(ChannelMsg::WindowAdjusted { new_size })) if new_size == expected));
+        }
+        assert!(matches!(inbox.poll_recv(&mut cx), Poll::Ready(Some(ChannelMsg::ExitStatus { exit_status: 7 }))));
+        assert!(matches!(inbox.poll_recv(&mut cx), Poll::Ready(Some(ChannelMsg::Eof))));
+        assert!(matches!(inbox.poll_recv(&mut cx), Poll::Ready(Some(ChannelMsg::Close))));
+    }
 
     #[test]
     fn required_control_overflow_reports_the_typed_tail_once() {
