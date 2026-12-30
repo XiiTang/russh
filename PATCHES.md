@@ -7,6 +7,20 @@ fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
+## Staging owned direct TCP/IP opens
+
+Boundless SSH Client::tunnel needs the same external socket owner through
+native retirement as channel_open_direct_tcpip_with_owner, and the same
+separate queue reservation as reserve_channel_open_direct_tcpip. Expose
+their existing shared reserve_tcpip function so connection disposal can
+bar an unsent routed OPEN after a queue wait. Upstream v0.67.1 still
+combines submission and confirmation and has no such owner. This is an
+adapter requirement. The function body, ordinary caller, cancellation,
+timeout, queue errors and confirmation handling are unchanged.
+staged_tunnel_keeps_its_owner_until_abandonment_or_retirement checks
+abandonment before and after submission. The existing staged OPEN and
+released stream tests cover confirmation and queued native data.
+
 ## Rebuild on 0.66.2
 
 `git diff v0.66.1 0c69f72` (the previous `boundless`) was applied to the

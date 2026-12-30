@@ -1397,7 +1397,9 @@ impl<H: Handler> Handle<H> {
         self.reserve_tcpip(host_to_connect, port_to_connect, originator_address, originator_port, None).await
     }
 
-    async fn reserve_tcpip<A: Into<String>, B: Into<String>>(
+    /// Reserve a direct TCP/IP OPEN with its external owner. Dropping the
+    /// unsent slot returns the owner. Sending keeps it until native retirement.
+    pub async fn reserve_tcpip<A: Into<String>, B: Into<String>>(
         &self,
         host_to_connect: A,
         port_to_connect: u32,
@@ -3121,6 +3123,27 @@ mod tests {
         assert_eq!(handle.sender.capacity(), capacity);
         assert!(session.receiver.try_recv().is_err());
         assert!(handle.opening(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_tunnel_keeps_its_owner_until_abandonment_or_retirement() {
+        let (mut session, handle) = global_forward_fixture();
+        for submit in [false, true] {
+            let owner = Arc::new(());
+            let retired = Arc::downgrade(&owner);
+            let slot = handle.reserve_tcpip("host", 22, "origin", 42, Some(owner)).await.unwrap();
+            assert!(retired.upgrade().is_some());
+            assert!(session.receiver.try_recv().is_err());
+            if submit {
+                drop(slot.send(None));
+                assert!(retired.upgrade().is_some());
+                drop(session.receiver.try_recv().unwrap());
+            } else {
+                drop(slot);
+                assert!(session.receiver.try_recv().is_err());
+            }
+            assert!(retired.upgrade().is_none());
+        }
     }
 
     #[tokio::test]
