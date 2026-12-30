@@ -545,6 +545,8 @@ pub(crate) struct ChannelParams {
     pending_data: std::collections::VecDeque<(bytes::Bytes, Option<u32>, usize)>,
     pending_eof: bool,
     pending_close: bool,
+    /// Client channel writer messages accepted into output or pending data.
+    applied: u64,
     close_sent: bool,
     close_received: bool,
     _handles: Option<std::sync::Arc<crate::channels::handles::Handles>>,

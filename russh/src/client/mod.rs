@@ -180,7 +180,12 @@ pub enum Surrender {
 /// indicates a native error. Release exclusion before waking other tasks.
 pub trait SurrenderGuard {
     /// Deposit the disposition while still holding exclusion.
-    fn commit(self: Box<Self>, disposition: Surrender);
+    /// `applied` counts writer data fragments, requests and EOF accepted by
+    /// this channel, excluding CLOSE and writes by handle. `pending` reports
+    /// data or EOF still buffered before this transition. Release preserves
+    /// that work. PeerClose and ManagedCancel discard it. Neither fact proves
+    /// a transport flush.
+    fn commit(self: Box<Self>, disposition: Surrender, applied: u64, pending: bool);
 }
 
 /// One client channel's recipient. The caller keeps it alive. Methods run
@@ -2386,7 +2391,24 @@ impl Session {
             AppQueue::Outbound => self.taken.outbound += 1,
             AppQueue::Inbound => self.taken.inbound += 1,
         }
-        self.handle_msg(msg)
+        // A dispatch to a closed channel succeeds without writing. Only
+        // credit messages from channel writers, once, before any replay.
+        let writer = match &msg {
+            Msg::Channel(_, ChannelMsg::Close | ChannelMsg::HandleData { .. }) => None,
+            Msg::Channel(id, message) => Some((*id, matches!(
+                message, ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. }
+            ))),
+            _ => None,
+        };
+        self.handle_msg(msg)?;
+        if let Some((id, data)) = writer
+            && let Some(enc) = self.common.encrypted.as_mut()
+            && let Some(channel) = crate::session::sendable_mut(&mut enc.channels, id)
+            && !(data && (channel.close_received || channel.pending_close))
+        {
+            channel.applied += 1;
+        }
+        Ok(())
     }
 
     /// Data for an open channel no reader holds any more, such as one closing

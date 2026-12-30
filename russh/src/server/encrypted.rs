@@ -2178,6 +2178,7 @@ impl Session {
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
+            applied: 0,
             close_sent: false,
             close_received: false,
         };

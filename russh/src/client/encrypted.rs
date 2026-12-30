@@ -919,6 +919,7 @@ impl Session {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    applied: 0,
                     close_sent: false,
                     close_received: false,
                 };
@@ -1204,6 +1205,8 @@ impl Encrypted {
         let recipient = handles.as_ref().and_then(|h| h.recipient());
         let _discarded;
         let guard = recipient.as_ref().map(|r| r.begin_surrender());
+        let applied = channel.applied;
+        let pending = !channel.pending_data.is_empty() || channel.pending_eof;
         if guard.is_some() && disposition != Surrender::Release {
             _discarded = std::mem::take(&mut channel.pending_data);
         }
@@ -1213,7 +1216,7 @@ impl Encrypted {
             Surrender::Release => self.close(id)?,
         }
         if let Some(guard) = guard {
-            guard.commit(disposition);
+            guard.commit(disposition, applied, pending);
         }
         Ok(())
     }

@@ -1210,3 +1210,25 @@ cancellation, close and timeout paths. The other changes in e009f43b
 replace channel queues and overlap this fork's read-paced inbox.
 rekey_allows_all_inflight_windows_and_limits_control_traffic covers both
 data forms and excess control traffic through the client packet handler.
+
+## Client writer progress at channel surrender
+
+Boundless #3973 needs to distinguish a queued channel write ignored after
+peer CLOSE from a write included in a later successful session flush. Upstream
+v0.67.1 still lets dispatch to a removed channel succeed without output and
+has no surrender receipt. This extends the fork's existing client binding.
+It adds no wire operation. Recheck at the next upstream update.
+
+Count each channel writer message applied by either application queue,
+except CLOSE (which can also be reciprocal). Exclude independent Handle
+writes, internal replies and replay. Snapshot that count and pending data
+or EOF under the existing guard before removal. Keep the existing close
+ordering, graceful release behind pending data, immediate managed cancel
+and peer surrender, ignored late messages, error return without commit,
+timeouts and absence of retries. Session shutdown and flush are unchanged.
+
+Boundless src/protocols/ssh/channel.rs will compare these facts with admission
+under its own exclusion. It owns the close decision. The lifecycle tests
+in russh/src/client/tests/lifecycle.rs cover both dispatch orders, a local
+CLOSE followed by an ignored request, a pending tail across release and
+peer close, managed cancellation and the incoming queue fence.

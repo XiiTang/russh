@@ -5,7 +5,7 @@ use std::sync::Mutex;
 struct Receipt {
     refusal: Mutex<Option<crate::RemoteChannelOpenFailureInfo>>,
     grant: Mutex<Option<ChannelId>>,
-    closes: Mutex<Vec<Surrender>>,
+    closes: Mutex<Vec<(Surrender, u64, bool)>>,
 }
 
 impl ChannelLifecycle for Receipt {
@@ -22,9 +22,9 @@ impl ChannelLifecycle for Receipt {
     }
 }
 
-impl SurrenderGuard for std::sync::MutexGuard<'_, Vec<Surrender>> {
-    fn commit(mut self: Box<Self>, disposition: Surrender) {
-        self.push(disposition);
+impl SurrenderGuard for std::sync::MutexGuard<'_, Vec<(Surrender, u64, bool)>> {
+    fn commit(mut self: Box<Self>, disposition: Surrender, applied: u64, pending: bool) {
+        self.push((disposition, applied, pending));
     }
 }
 
@@ -75,7 +75,7 @@ async fn staged_open_peer_close_precedes_confirmation_poll() {
     session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
     assert_eq!(*receipt.grant.lock().unwrap(), Some(id));
     peer_close(&mut session, id).await;
-    assert_eq!(*receipt.closes.lock().unwrap(), [Surrender::PeerClose]);
+    assert_eq!(*receipt.closes.lock().unwrap(), [(Surrender::PeerClose, 0, false)]);
     drop(session);
     let mut channel = confirmation.await.unwrap().unwrap();
     assert_eq!(channel.id(), id);
@@ -92,10 +92,11 @@ async fn staged_open_managed_takeover_and_later_peer_close_are_distinct() {
     session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
     assert!(receipt.closes.lock().unwrap().is_empty());
     session.close_released_channels(|_, w| w).unwrap();
-    assert_eq!(*receipt.closes.lock().unwrap(), [Surrender::ManagedCancel]);
+    assert_eq!(*receipt.closes.lock().unwrap(), [(Surrender::ManagedCancel, 0, false)]);
     assert!(!session.channels.contains_key(&id));
     peer_close(&mut session, id).await;
-    assert_eq!(*receipt.closes.lock().unwrap(), [Surrender::ManagedCancel, Surrender::PeerClose]);
+    assert_eq!(*receipt.closes.lock().unwrap(),
+        [(Surrender::ManagedCancel, 0, false), (Surrender::PeerClose, 0, false)]);
 }
 
 #[tokio::test]
@@ -128,7 +129,7 @@ async fn staged_open_incoming_binding_waits_for_actual_fence_takeover() {
     let message = session.inbound_channel_receiver.try_recv().unwrap();
     session.handle_app_msg(AppQueue::Inbound, message).unwrap();
     session.close_released_channels(|_, w| w).unwrap();
-    assert_eq!(*receipt.closes.lock().unwrap(), [Surrender::Release]);
+    assert_eq!(*receipt.closes.lock().unwrap(), [(Surrender::Release, 1, false)]);
     assert!(receipt.grant.lock().unwrap().is_none());
 }
 
@@ -232,4 +233,63 @@ async fn batched_handle_data_follows_incoming_confirmation() {
     session.drain_priority_msgs().unwrap();
 
     crate::tests::assert_confirmation_then_data(&session.common.encrypted.as_ref().unwrap().write);
+}
+
+#[tokio::test]
+async fn surrender_counts_only_messages_applied_before_close() {
+    for peer_first in [false, true] {
+        let (mut session, handle) = global_forward_fixture();
+        let receipt = Arc::new(Receipt::default());
+        let confirmation = handle.reserve_channel_open_session().await.unwrap().send(Some(bind(&receipt)));
+        let id = take_open(&mut session);
+        session.process_packet(&mut TestHandler, &open_confirmation(id, 64)).await.unwrap();
+        let channel = confirmation.await.unwrap().unwrap();
+        channel.data_bytes("a").await.unwrap();
+        channel.extended_data_bytes(1, "b").await.unwrap();
+        channel.window_change(80, 24, 0, 0).await.unwrap();
+        channel.eof().await.unwrap();
+        channel.close().await.unwrap();
+        // Even before the reciprocal CLOSE removes the mapping this is a no-op.
+        channel.window_change(40, 24, 0, 0).await.unwrap();
+        drop(channel);
+        if peer_first {
+            peer_close(&mut session, id).await;
+        }
+        for _ in 0..6 {
+            let message = session.receiver.try_recv().unwrap();
+            session.handle_app_msg(AppQueue::Outbound, message).unwrap();
+        }
+        if !peer_first {
+            peer_close(&mut session, id).await;
+        }
+        let applied = if peer_first { 0 } else { 4 };
+        assert_eq!(*receipt.closes.lock().unwrap(), [(Surrender::PeerClose, applied, false)]);
+    }
+}
+
+#[tokio::test]
+async fn release_preserves_a_tail_that_peer_close_can_still_discard() {
+    for window in [1, 4] {
+        let (mut session, handle) = global_forward_fixture();
+        let receipt = Arc::new(Receipt::default());
+        let confirmation = handle.reserve_channel_open_session().await.unwrap().send(Some(bind(&receipt)));
+        let id = take_open(&mut session);
+        session.process_packet(&mut TestHandler, &open_confirmation(id, window)).await.unwrap();
+        let channel = confirmation.await.unwrap().unwrap();
+        // Feed one whole writer message at the engine boundary to force a partial write.
+        let message = Msg::Channel(id, ChannelMsg::Data { data: "tail".into() });
+        session.handle_app_msg(AppQueue::Outbound, message).unwrap();
+        drop(channel);
+        session.close_released_channels(|_, w| w).unwrap();
+        let ch = &session.common.encrypted.as_ref().unwrap().channels[&id];
+        let owed: usize = ch.pending_data.iter().map(|(b, _, offset)| b.len() - offset).sum();
+        assert_eq!(owed, 4 - window as usize);
+        peer_close(&mut session, id).await;
+        let pending = owed != 0;
+        assert_eq!(*receipt.closes.lock().unwrap(), [
+            (Surrender::Release, 1, pending),
+            (Surrender::PeerClose, 1, pending),
+        ]);
+        assert!(!session.common.encrypted.as_ref().unwrap().channels.contains_key(&id));
+    }
 }

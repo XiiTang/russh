@@ -909,6 +909,7 @@ impl Encrypted {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    applied: 0,
                     close_sent: false,
                     close_received: false,
                 });
@@ -1044,6 +1045,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            applied: 0,
             close_sent: false,
             close_received: false,
         }
@@ -1101,6 +1103,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            applied: 0,
             close_sent: false,
             close_received: false,
         }
