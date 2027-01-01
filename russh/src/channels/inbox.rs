@@ -2,9 +2,11 @@
 //! The connection reader must never await an application channel receiver.
 //! A reader that stops reading ends only the inbound direction: data that
 //! reaches nobody still counts as consumed, so the peer's window keeps moving.
+mod records;
+
 use crate::ChannelMsg;
+use records::Records;
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker},
 };
@@ -12,7 +14,7 @@ use tokio::sync::Notify;
 
 #[derive(Debug)]
 struct State {
-    queue: VecDeque<ChannelMsg>,
+    queue: Records,
     controls: usize,
     adjustments: usize,
     consumed: u32,
@@ -44,7 +46,7 @@ impl Inbox {
     pub(crate) fn new(wake_session: Arc<Notify>, control_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
-                queue: VecDeque::new(),
+                queue: Records::default(),
                 controls: 0,
                 adjustments: 0,
                 consumed: 0,
@@ -95,7 +97,7 @@ impl Inbox {
                 state.controls += 1;
             }
         }
-        state.queue.push_back(message);
+        state.queue.push(message);
         if let Some(waker) = state.waker.take() {
             waker.wake();
         }
@@ -103,7 +105,7 @@ impl Inbox {
     }
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<ChannelMsg>> {
         let mut state = self.state();
-        if let Some(message) = state.queue.pop_front() {
+        if let Some(message) = state.queue.pop() {
             let size = bytes(&message);
             if matches!(message, ChannelMsg::WindowAdjusted { .. }) {
                 state.adjustments -= 1;
@@ -140,11 +142,13 @@ impl Inbox {
     pub(crate) fn close_reader(&self) {
         let mut state = self.state();
         state.reader_closed = true;
-        let queued: u32 = state.queue.drain(..).map(|message| bytes(&message)).sum();
-        state.consumed += queued;
+        let discarded = std::mem::take(&mut state.queue);
+        state.consumed += discarded.payload;
         state.controls = 0;
         state.adjustments = 0;
+        drop(state);
         self.wake_session.notify_one();
+        drop(discarded);
     }
     pub(crate) fn close_sender(&self) {
         let mut state = self.state();
@@ -266,12 +270,14 @@ mod tests {
             }
         }
 
-        // No operation may observe or mutate the potentially damaged state.
-        let state = inbox
+        // Inspect the complete unconsumed record only after all operations refused the lock.
+        let mut state = inbox
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.payload, 6);
+        assert!(matches!(state.queue.pop(), Some(ChannelMsg::Data { data }) if data.as_ref() == b"queued"));
+        assert!(state.queue.pop().is_none());
         assert_eq!(state.controls, 0);
         assert_eq!(state.consumed, 0);
         assert!(!state.closed);

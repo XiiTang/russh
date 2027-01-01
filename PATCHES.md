@@ -7,6 +7,27 @@ fork. Keep a patch only while upstream lacks the behavior, and run its
 regression and Boundless's SSH tests before moving the pin.
 
 
+## Pack unread client channel messages
+
+Boundless SSH channel events in src/protocols/ssh/channel.rs preserve each
+packet and its extended type. SFTP and jump streams rely on whole-message
+credit at dequeue. The consumption-paced client inbox used to retain a
+ChannelMsg slot and a backing per nonempty packet, up to one per window byte.
+Store tagged records across 16 KiB blocks, with one marker per queued control.
+Only the ends can have slack. At most six record bytes per data byte are
+needed even for one-byte extended messages. The empty queue reuses one block.
+Reader close detaches storage and returns the queued payload once. Sender
+close still leaves the prefix readable. Overflow, cancellation, wakeups and
+the engine's window and retirement paths keep their existing semantics.
+
+Upstream v0.66.2 awaits a bounded message queue. v0.67.1 (44cdd087)
+paces a read channel by consumption but merges adjacent like packets
+in channels/queue.rs and can still wait for slots across controls.
+Reassess when upstream preserves packet boundaries, bounds fragmented
+storage and keeps unrelated channels moving. Cover split fields, retained
+output, full windows and repeated close in channels::inbox::records::tests,
+control overflow in channels::inbox and credit in client_receive_window.
+
 ## Rebuild on 0.66.2
 
 `git diff v0.66.1 0c69f72` (the previous `boundless`) was applied to the
