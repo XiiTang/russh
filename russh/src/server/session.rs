@@ -671,11 +671,20 @@ impl Session {
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
         let mut is_reading = None;
+        let window_size = self.common.config.window_size as usize;
+        let mut sending = crate::sshbuffer::Sending::default();
+        // Whether the stream has stopped taking the output being sent.
+        let mut stalled = false;
+        // Whether a keepalive already waits behind the output being sent.
+        let mut keepalive_queued = false;
+        // Whether anything but keepalives happened since the inactivity timer
+        // was set.
+        let mut active = false;
 
         #[allow(clippy::panic)] // false positive in macro
         while !self.common.disconnected {
             self.common.received_data = false;
-            let mut sent_keepalive = false;
+            let mut keepalive_elapsed = false;
 
             // Drain messages already queued on the session channel (e.g. shell
             // output pushed via `Handle::data()` from a spawned task) before
@@ -688,8 +697,9 @@ impl Session {
             const MAX_MESSAGES_PER_BATCH: usize = 64;
             // Leave application messages in the bounded receiver once a peer's
             // channel window is exhausted. Network reads remain active so a
-            // window adjustment can release the queued data.
-            if !self.kex.active() && !self.common.has_any_pending_data() {
+            // window adjustment can release the queued data. The same goes for
+            // a stream that takes no more output.
+            if !self.kex.active() && !stalled && !self.common.has_any_pending_data() {
                 let mut drained = 0;
                 while drained < MAX_MESSAGES_PER_BATCH {
                     // Only Empty/Disconnected end the drain; both mean "nothing
@@ -708,13 +718,23 @@ impl Session {
                     }
                 }
                 if drained > 0 {
+                    active = true;
                     self.flush()?;
-                    crate::flush_or_timeout(
-                        &mut self.common.packet_writer,
-                        &mut stream_write,
-                        inactivity_timer.as_mut(),
-                    )
-                    .await?;
+                    if self.common.disconnected {
+                        crate::flush_or_timeout(
+                            &mut sending,
+                            &mut self.common.packet_writer,
+                            &mut stream_write,
+                            inactivity_timer.as_mut(),
+                        )
+                        .await?;
+                    } else {
+                        stalled = crate::push(
+                            &mut sending,
+                            &mut self.common.packet_writer,
+                            &mut stream_write,
+                        )?;
+                    }
                 }
                 // A drained Disconnect sets this; don't block in `select!` after.
                 if self.common.disconnected {
@@ -725,8 +745,12 @@ impl Session {
             let rekey_timer = future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
 
+            let can_receive = !self.kex.active() && !stalled;
             tokio::select! {
-                r = &mut reading => {
+                r = sending.finish(&mut stream_write), if stalled => map_err!(r)?,
+                // While output waits, stop reading once the replies to what was
+                // read exceed a channel window.
+                r = &mut reading, if !stalled || self.common.queued_output() <= window_size => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
                         Err(e) => return Err(e.into())
@@ -751,10 +775,14 @@ impl Session {
                             std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
 
                             let kex_was_active = self.kex.active();
-                            match reply(&mut self, &mut handler, &mut pkt).await {
-                                Ok(_) => {},
-                                Err(e) => return Err(e),
-                            }
+                            // A full channel or the handler can hold this up.
+                            crate::while_sending(
+                                reply(&mut self, &mut handler, &mut pkt),
+                                &mut sending,
+                                &mut stream_write,
+                                inactivity_timer.as_mut(),
+                            )
+                            .await??;
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
 
                             if kex_was_active && !self.kex.active() {
@@ -784,8 +812,11 @@ impl Session {
                         debug!("Timeout, client not responding to keepalives");
                         return Err(crate::Error::KeepaliveTimeout.into());
                     }
-                    sent_keepalive = true;
-                    self.keepalive_request()?;
+                    keepalive_elapsed = true;
+                    if !keepalive_queued {
+                        self.keepalive_request()?;
+                        keepalive_queued = stalled;
+                    }
                 }
                 () = &mut inactivity_timer => {
                     debug!("timeout");
@@ -802,7 +833,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.priority_receiver.recv(), if !self.kex.active() => {
+                msg = self.priority_receiver.recv(), if can_receive => {
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
                         None => {
@@ -810,7 +841,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.receiver.recv(), if !self.kex.active() && !self.common.has_any_pending_data() => {
+                msg = self.receiver.recv(), if can_receive && !self.common.has_any_pending_data() => {
                     // Channel open replies must be dispatched before any
                     // channel traffic queued after them: `msg` may be data for
                     // a channel whose confirmation is still sitting in the
@@ -828,14 +859,27 @@ impl Session {
                     }
                 }
             }
+            let batch_sent = stalled && sending.is_done();
+            if batch_sent {
+                keepalive_queued = false;
+            }
             self.flush()?;
 
-            crate::flush_or_timeout(
-                &mut self.common.packet_writer,
-                &mut stream_write,
-                inactivity_timer.as_mut(),
-            )
-            .await?;
+            if self.common.disconnected {
+                crate::flush_or_timeout(
+                    &mut sending,
+                    &mut self.common.packet_writer,
+                    &mut stream_write,
+                    inactivity_timer.as_mut(),
+                )
+                .await?;
+            } else if !stalled || batch_sent {
+                stalled = crate::push(
+                    &mut sending,
+                    &mut self.common.packet_writer,
+                    &mut stream_write,
+                )?;
+            }
 
             if self.common.received_data {
                 // Reset the number of failed keepalive attempts. We don't
@@ -845,7 +889,7 @@ impl Session {
                 // data from it.
                 self.common.alive_timeouts = 0;
             }
-            if (self.common.received_data || sent_keepalive)
+            if (self.common.received_data || keepalive_elapsed)
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     keepalive_timer.as_mut().as_pin_mut(),
                     self.common.config.keepalive_interval,
@@ -853,13 +897,17 @@ impl Session {
             {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
-            if !sent_keepalive
+            active |= self.common.received_data || !(keepalive_elapsed || batch_sent);
+            // Output that waits keeps the deadline it began with.
+            if active
+                && (batch_sent || !stalled)
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,
                 )
             {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
+                active = false;
             }
         }
         debug!("disconnected");

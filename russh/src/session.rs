@@ -129,6 +129,12 @@ impl ChannelFlushResult {
 }
 
 impl<C> CommonSession<C> {
+    /// Output that waits behind what is being sent, in either buffer: during a
+    /// key exchange most packets are held back unsealed.
+    pub(crate) fn queued_output(&self) -> usize {
+        self.packet_writer.queued() + self.encrypted.as_ref().map_or(0, |enc| enc.write.len())
+    }
+
     pub(crate) fn has_any_pending_data(&self) -> bool {
         self.encrypted
             .as_ref()
