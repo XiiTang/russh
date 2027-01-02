@@ -1489,6 +1489,16 @@ impl Session {
 
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
+        let window_size = self.common.config.window_size as usize;
+        let mut sending = crate::sshbuffer::Sending::default();
+        // Whether the stream has stopped taking the output being sent.
+        let mut stalled = false;
+        // Whether a keepalive already waits behind the output being sent.
+        let mut keepalive_queued = false;
+        // Whether anything but keepalives happened since the inactivity timer
+        // was set.
+        let mut active = false;
+        let mut peer_disconnected = false;
 
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
@@ -1498,13 +1508,17 @@ impl Session {
             let mut keepalive_elapsed = false;
             // Keep reading the network for window adjustments, but leave
             // application output in its bounded receivers while a channel is
-            // window-blocked.
-            let can_receive_outbound = !self.kex.active() && !self.common.has_any_pending_data();
+            // window-blocked or the stream takes no more.
+            let can_receive = !self.kex.active() && !stalled;
+            let can_receive_outbound = can_receive && !self.common.has_any_pending_data();
             let rekey_timer =
                 crate::future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
             tokio::select! {
-                r = &mut reading => {
+                r = sending.finish(stream_write), if stalled => map_err!(r)?,
+                // While output waits, stop reading once the replies to what was
+                // read exceed a channel window.
+                r = &mut reading, if !stalled || self.common.queued_output() <= window_size => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
                         Err(e) => return Err(e.into())
@@ -1522,10 +1536,18 @@ impl Session {
                         if pkt.buffer[0] == crate::msg::DISCONNECT {
                             debug!("received disconnect");
                             result = self.process_disconnect(&pkt).map_err(H::Error::from);
+                            peer_disconnected = true;
                         } else {
                             self.common.received_data = true;
                             let kex_was_active = self.kex.active();
-                            reply(self, handler, kex_done_signal, &mut pkt).await?;
+                            // A full channel or the handler can hold this up.
+                            crate::while_sending(
+                                reply(self, handler, kex_done_signal, &mut pkt),
+                                &mut sending,
+                                stream_write,
+                                inactivity_timer.as_mut(),
+                            )
+                            .await??;
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
 
                             if kex_was_active && !self.kex.active() {
@@ -1559,7 +1581,10 @@ impl Session {
                             debug!("Timeout, server not responding to keepalives");
                             return Err(crate::Error::KeepaliveTimeout.into());
                         }
-                        self.send_keepalive(true)?;
+                        if !keepalive_queued {
+                            self.send_keepalive(true)?;
+                            keepalive_queued = stalled;
+                        }
                     }
                 }
                 () = &mut inactivity_timer => {
@@ -1596,7 +1621,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.priority_receiver.recv(), if !self.kex.active() => {
+                msg = self.priority_receiver.recv(), if can_receive => {
                     match msg {
                         Some(msg) => self.handle_msg(msg)?,
                         None => (),
@@ -1623,13 +1648,25 @@ impl Session {
                 }
             };
 
+            let batch_sent = stalled && sending.is_done();
+            if batch_sent {
+                keepalive_queued = false;
+            }
             self.flush()?;
-            crate::flush_or_timeout(
-                &mut self.common.packet_writer,
-                stream_write,
-                inactivity_timer.as_mut(),
-            )
-            .await?;
+            if self.common.disconnected {
+                // The peer takes nothing after its own DISCONNECT.
+                if !peer_disconnected {
+                    crate::flush_or_timeout(
+                        &mut sending,
+                        &mut self.common.packet_writer,
+                        stream_write,
+                        inactivity_timer.as_mut(),
+                    )
+                    .await?;
+                }
+            } else if !stalled || batch_sent {
+                stalled = crate::push(&mut sending, &mut self.common.packet_writer, stream_write)?;
+            }
 
             if let Some(ref mut enc) = self.common.encrypted
                 && let EncryptedState::InitCompression = enc.state
@@ -1657,13 +1694,17 @@ impl Session {
             {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
-            if !keepalive_elapsed
+            active |= self.common.received_data || !(keepalive_elapsed || batch_sent);
+            // Output that waits keeps the deadline it began with.
+            if active
+                && (batch_sent || !stalled)
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,
                 )
             {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
+                active = false;
             }
         }
 

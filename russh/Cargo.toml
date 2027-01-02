@@ -110,6 +110,7 @@ tokio = { workspace = true, features = [
     "sync",
     "macros",
     "process",
+    "test-util",
 ] }
 
 [features]

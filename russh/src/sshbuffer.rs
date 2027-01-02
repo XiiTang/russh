@@ -319,6 +319,109 @@ fn packet_bytes_compressed_matches_packet_output() {
     assert_eq!(packet_bytes_writer.buffer().bytes, packet_bytes);
 }
 
+/// A stream that takes what each step says, and then nothing.
+#[cfg(test)]
+#[derive(Default)]
+struct Steps {
+    /// `None` refuses once, `Some(n)` takes at most `n` bytes.
+    steps: std::collections::VecDeque<Option<usize>>,
+    flushed: bool,
+    taken: Vec<u8>,
+}
+
+#[cfg(test)]
+impl AsyncWrite for Steps {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.steps.pop_front().flatten() {
+            None => std::task::Poll::Pending,
+            Some(limit) => {
+                let taken = limit.min(bytes.len());
+                self.taken.extend_from_slice(&bytes[..taken]);
+                std::task::Poll::Ready(Ok(taken))
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.flushed {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn an_interrupted_write_goes_on_where_the_stream_stopped() {
+    use futures::FutureExt;
+
+    let mut writer = PacketWriter::clear();
+    let mut sending = Sending::default();
+    writer.packet_raw(b"the packet being sent").unwrap();
+    let mut expected = writer.buffer().buffer.clone();
+    let mut stream = Steps {
+        steps: [Some(3), Some(2), None].into(),
+        ..Steps::default()
+    };
+    assert!(sending.flush(&mut writer, &mut stream).now_or_never().is_none());
+    stream.steps = [Some(4), None].into();
+    assert!(sending.finish(&mut stream).now_or_never().is_none());
+
+    // Everything is taken, and the flush waits.
+    stream.steps = [Some(usize::MAX)].into();
+    assert!(sending.finish(&mut stream).now_or_never().is_none());
+    assert_eq!(stream.taken, expected);
+
+    // What comes now is not mixed with what the stream already has.
+    writer.packet_raw(b"a later packet").unwrap();
+    expected.extend_from_slice(&writer.buffer().buffer);
+    assert!(sending.finish(&mut stream).now_or_never().is_none());
+    assert_ne!(writer.queued(), 0);
+    stream.flushed = true;
+    assert!(matches!(
+        sending.finish(&mut stream).now_or_never(),
+        Some(Ok(()))
+    ));
+    assert_eq!(stream.taken.len() + writer.queued(), expected.len());
+
+    stream.steps = [Some(1), Some(usize::MAX)].into();
+    assert!(matches!(
+        sending.flush(&mut writer, &mut stream).now_or_never(),
+        Some(Ok(()))
+    ));
+    assert_eq!(writer.queued(), 0);
+    assert_eq!(stream.taken, expected);
+}
+
+#[test]
+fn a_stream_that_takes_nothing_is_an_error() {
+    use futures::FutureExt;
+
+    let mut writer = PacketWriter::clear();
+    let mut sending = Sending::default();
+    writer.packet_raw(b"packet").unwrap();
+    let mut stream = Steps {
+        steps: [Some(1), Some(0)].into(),
+        ..Steps::default()
+    };
+    let error = sending.flush(&mut writer, &mut stream).now_or_never().unwrap();
+    assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+}
+
 /// SSH packet read/write buffer. Uses Vec<u8> (not CryptoVec/mlocked) because
 /// packet data is not secret material.
 #[derive(Debug, Default)]
@@ -389,6 +492,60 @@ impl PacketBytesWriter {
 pub(crate) struct IncomingSshPacket {
     pub buffer: Vec<u8>,
     pub seqn: Wrapping<u32>,
+}
+
+/// The output being sent. It lives apart from the session, so that a packet can
+/// be handled, which borrows the session, while this goes on.
+#[derive(Default)]
+pub(crate) struct Sending {
+    batch: Vec<u8>,
+    /// How much of `batch` the stream has taken.
+    sent: usize,
+}
+
+impl Sending {
+    /// Takes what is queued in `writer`, unless a batch is still being sent.
+    /// Returns whether there is something to send.
+    fn take(&mut self, writer: &mut PacketWriter) -> bool {
+        if self.batch.is_empty() {
+            std::mem::swap(&mut self.batch, &mut writer.write_buffer.buffer);
+        }
+        !self.batch.is_empty()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.batch.is_empty()
+    }
+
+    /// Sends the rest of the batch. Dropping this future loses nothing: the
+    /// next call goes on after the last byte the stream took.
+    pub async fn finish<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> std::io::Result<()> {
+        while let Some(rest) = self.batch.get(self.sent..).filter(|rest| !rest.is_empty()) {
+            match w.write(rest).await? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                taken => self.sent += taken,
+            }
+        }
+        if !self.batch.is_empty() {
+            w.flush().await?;
+            self.batch.clear();
+            self.sent = 0;
+        }
+        Ok(())
+    }
+
+    /// Sends the batch and everything queued after it. Can be dropped like
+    /// [`finish`](Self::finish).
+    pub async fn flush<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut PacketWriter,
+        w: &mut W,
+    ) -> std::io::Result<()> {
+        while self.take(writer) {
+            self.finish(w).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Packet writer for constructing and encrypting outgoing SSH packets.
@@ -614,5 +771,10 @@ impl PacketWriter {
             self.write_buffer.buffer.clear();
         }
         Ok(())
+    }
+
+    /// How much output is queued.
+    pub fn queued(&self) -> usize {
+        self.write_buffer.buffer.len()
     }
 }

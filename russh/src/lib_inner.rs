@@ -3,6 +3,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::future::{Future, Pending};
 use std::pin::Pin;
 
+use futures::FutureExt;
 use futures::future::Either as EitherFuture;
 use log::{debug, warn};
 use parsing::ChannelOpenConfirmation;
@@ -537,13 +538,49 @@ impl ChannelParams {
     }
 }
 
+/// Sends what the stream takes at once. Returns whether output is left, which
+/// the session loop then sends while it goes on reading and timing.
+pub(crate) fn push<W: AsyncWrite + Unpin>(
+    sending: &mut sshbuffer::Sending,
+    writer: &mut sshbuffer::PacketWriter,
+    stream: &mut W,
+) -> Result<bool, Error> {
+    Ok(sending
+        .flush(writer, stream)
+        .now_or_never()
+        .transpose()?
+        .is_none())
+}
+
+/// Runs `work`, which may wait for the application, without holding up the
+/// batch being sent or its deadline.
+pub(crate) async fn while_sending<T, W: AsyncWrite + Unpin>(
+    work: impl Future<Output = T>,
+    sending: &mut sshbuffer::Sending,
+    stream: &mut W,
+    inactivity_timer: Pin<&mut impl Future<Output = ()>>,
+) -> Result<T, Error> {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => return Ok(result),
+        r = sending.finish(stream) => r?,
+        _ = inactivity_timer => {
+            debug!("timeout while writing");
+            return Err(Error::InactivityTimeout);
+        }
+    }
+    Ok(work.await)
+}
+
 pub(crate) async fn flush_or_timeout<W: AsyncWrite + Unpin>(
+    sending: &mut sshbuffer::Sending,
     writer: &mut sshbuffer::PacketWriter,
     stream: &mut W,
     inactivity_timer: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), Error> {
     tokio::select! {
-        r = writer.flush_into(stream) => Ok(r?),
+        r = sending.flush(writer, stream) => Ok(r?),
         _ = inactivity_timer => {
             debug!("timeout while writing");
             Err(Error::InactivityTimeout)
